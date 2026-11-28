@@ -13,11 +13,13 @@ def resolve_maps_dir() -> Path:
     if env_dir and Path(env_dir).is_dir():
         return Path(env_dir)
 
+    # 런치 파일과 같은 위치: $(find-pkg-prefix stack_master)/../../stack_master/maps
+    # (install/share 쪽 maps 는 빌드 시점 복사본이라 나중에 추가된 맵이 없다)
     try:
-        from ament_index_python.packages import get_package_share_directory
-        pkg_maps = Path(get_package_share_directory("stack_master")) / "maps"
-        if pkg_maps.is_dir():
-            return pkg_maps
+        from ament_index_python.packages import get_package_prefix
+        src_maps = Path(get_package_prefix("stack_master")).parent.parent / "stack_master" / "maps"
+        if src_maps.is_dir():
+            return src_maps
     except Exception:
         pass
 

@@ -45,5 +45,7 @@
   "prox_v": 1.8,
   "mu_max": 1.6,
   "fg_check": false,
-  "scan_median_win": 0
+  "scan_median_win": 0,
+  "noise_adapt": true,
+  "obs_confirm": 2
 }

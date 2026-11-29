@@ -35,7 +35,7 @@ class UnifiedCorridorMPC:
             wall_clear_vmax=4.0, wall_pref=0.28, obs_pad_s=0.06, obs_pad_d=0.02,
             # 인지 (Perception)
             obs_edt=0.09, r_max=9.0, link=0.22, blind_after_wrap=0.07, carve=True,
-            scan_median_win=0,
+            scan_median_win=0, noise_adapt=False, edt_k=3.0, edt_max=0.2, scan_sig_alpha=0.1, obs_confirm=1,
             # 계획 (DP Corridor)
             ds=0.2, n=40, dd=0.05, dp_ds=0.5, dp_kmax=6, dp_dmax=1.8, dp_vmax=6.0, dp_adec=4.0,
             dp_near=0.6, p_near=30.0, w_dev=1.0, w_sl=2.0, w_cv=20.0, dp_kcap=0.8, dp_vfloor=2.0,
@@ -98,6 +98,8 @@ class UnifiedCorridorMPC:
             carve=self.carve, obs_pad_s=self.obs_pad_s, obs_pad_d=self.obs_pad_d,
             ds=self.ds, n_stations=self.n, creep_m_obs=self.creep_m_obs,
             creep_m_wall=self.creep_m_wall, scan_median_win=self.scan_median_win,
+            noise_adapt=self.noise_adapt, edt_k=self.edt_k, edt_max=self.edt_max,
+            scan_sig_alpha=self.scan_sig_alpha, obs_confirm=self.obs_confirm,
         )
         self.estimator = OnlineModelEstimator(self.p)
         self.planner = CorridorDPPlanner(self.track, self.p)

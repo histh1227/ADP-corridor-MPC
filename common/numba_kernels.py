@@ -287,6 +287,25 @@ def _corr1(s, wlo, whi, nf, fds, bx, bsd, w_h):
 
 
 @njit(cache=True)
+def _corr_box(s, bx, bsd, w_h):
+    """벽은 무시하고 방향이 정해진 박스만 반영한 통로 (차체 뒤쪽 점용)."""
+    lo = -10.0
+    hi = 10.0
+    for b in range(bx.shape[0]):
+        if bsd[b] == 0 or s < bx[b, 0] or s > bx[b, 1]:
+            continue
+        if bsd[b] > 0:
+            v = bx[b, 3] + w_h
+            if v > lo:
+                lo = v
+        else:
+            v = bx[b, 2] - w_h
+            if v < hi:
+                hi = v
+    return lo, hi
+
+
+@njit(cache=True)
 def _mpc_hp_k(st, X0, Xbar, kr, vpred, acc, dpl, dpath, lpts, wlo, whi, nf, fds, bx, bsd, w_h, v_min_plan, c_pref,
               q_d, q_mu, q_a, a_lat_hard, tab_plan, bA, bB, bb, bQ, bq, bC, blg, bug, blbx, bubx, cmu, lgc, ugc, dt,
               c_ty):
@@ -396,7 +415,10 @@ def _mpc_hp_k(st, X0, Xbar, kr, vpred, acc, dpl, dpath, lpts, wlo, whi, nf, fds,
         keff = kr[k] / Dk
         for j in range(nl):
             lp = lpts[j]
-            lo, hi = _corr1(st[k] + lp * cmy / Dk, wlo, whi, nf, fds, bx, bsd, w_h)
+            if lp < 0.0:
+                lo, hi = _corr_box(st[k] + lp * cmy / Dk, bx, bsd, w_h)
+            else:
+                lo, hi = _corr1(st[k] + lp * cmy / Dk, wlo, whi, nf, fds, bx, bsd, w_h)
             const = lp * (smy - cmy * mb) - keff * lp * lp / 2
             lo = lo - const
             hi = hi - const

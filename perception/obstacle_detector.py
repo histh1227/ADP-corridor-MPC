@@ -133,12 +133,34 @@ class ObstacleDetector:
 
     def plan_clear(self, plan: dict, dist: float, shift: float) -> bool:
         st, Xs, cum = plan['st'], plan['Xs'], plan['cum']
-        c0 = float(np.interp(shift, st - st[0], cum)) if shift > 0 else 0.0
-        k = np.flatnonzero((cum >= c0) & (cum <= c0 + dist))
-        if k.size == 0:
-            return True
-        xs, ys = self.track.xy(st[k], Xs[k, 0])
-        hd = np.array([self.track.heading(float(q)) for q in st[k]]) + Xs[k, 1]
+        if cum.size == 0 or st.size == 0 or Xs.shape[0] == 0:
+            return False
+        s_rel = st - st[0]
+        if shift > float(s_rel[-1]) + 1e-6:
+            return False
+        c0 = float(np.interp(shift, s_rel, cum)) if shift > 0.0 else float(cum[0])
+        c1 = c0 + max(float(dist), 0.0)
+        # 요청 검사 구간이 남은 계획 길이를 넘어가면 확인 불가(UNKNOWN -> False)
+        if c0 < float(cum[0]) - 1e-6 or c1 > float(cum[-1]) + 1e-6:
+            return False
+
+        # 시작점과 끝점을 반드시 포함해 5cm 간격으로 자세 보간 (격자 사이 빈 구간 누락 방지)
+        if c1 <= c0 + 1e-9:
+            c_eval = np.array([c0], dtype=np.float64)
+        else:
+            step = min(0.05, max(0.02, self.ds * 0.25))
+            n_samp = max(2, int(math.ceil((c1 - c0) / step)) + 1)
+            c_eval = np.linspace(c0, c1, n_samp)
+
+        s_eval = np.interp(c_eval, cum, st)
+        d_eval = np.interp(c_eval, cum, Xs[:, 0])
+        epsi_eval = np.interp(c_eval, cum, np.unwrap(Xs[:, 1]))
+
+        xs, ys = self.track.xy(s_eval, d_eval)
+        hd = np.array([self.track.heading(float(q)) for q in s_eval]) + epsi_eval
+        if not (np.isfinite(xs).all() and np.isfinite(ys).all() and np.isfinite(hd).all()):
+            return False
+
         c, s_ = np.cos(hd), np.sin(hd)
         pts = [np.stack([xs + lx_ * c - ly_ * s_, ys + lx_ * s_ + ly_ * c], 1) for lx_, ly_ in FRONT_PTS]
         P = np.concatenate(pts)

@@ -139,6 +139,7 @@ class LidarLocalizer:
         self.t_glob = -1e9
         self.q = 1.0
         self.last_info = None
+        self.last_reg_ok = False
         if not hasattr(self, 'rms_ema'):
             self.rms_ema = self.sig_b
         if not hasattr(self, 'rate'):
@@ -179,6 +180,7 @@ class LidarLocalizer:
         self.n_bad = 0
         self.lost = False
         self.q = q
+        self.last_reg_ok = bool(refine and scan is not None and q >= self.q_ok)
         return q
 
     def initialise(self, t, scan, pose0):
@@ -194,6 +196,9 @@ class LidarLocalizer:
         if ok:
             self.init_pose(t, pz[0], pz[1], pz[2], scan, refine=False)
             self.q = q
+            self.last_reg_ok = True
+        else:
+            self.last_reg_ok = False
         return ok, q
 
     def _set_all(self, s, P, delta):
@@ -315,12 +320,15 @@ class LidarLocalizer:
         if self.last_r is not None and np.array_equal(r, self.last_r):
             self.n_last = 0
             self.n_dup += 1
+            self.last_reg_ok = False
             s = self.s
             return s[0], s[1], s[2], s[3], s[4]
         dtw = t - self.t_wall
         if self.clock == 'wall':
             n0 = int(round(dtw / 0.01))
             if n0 <= 0:
+                self.n_last = 0
+                self.last_reg_ok = False
                 s = self.s
                 return s[0], s[1], s[2], s[3], s[4]
             n_exp = float(n0)
@@ -394,7 +402,8 @@ class LidarLocalizer:
             if self.K > 1:
                 try:
                     S2, P2, J = _mm_update(S1, P1, p0, A, bq)
-                    bad = ~np.isfinite(S2).all(axis=1) | ~np.isfinite(P2).all(axis=(1, 2)) |                         (np.abs(S2[:, 3] - s_new[3]) > 1.0) | ~np.isfinite(J)
+                    bad = (~np.isfinite(S2).all(axis=1) | ~np.isfinite(P2).all(axis=(1, 2)) |
+                           (np.abs(S2[:, 3] - s_new[3]) > 1.0) | ~np.isfinite(J))
                     if bad.any():
                         S2[bad] = s_new
                         P2[bad] = P_new
@@ -417,9 +426,11 @@ class LidarLocalizer:
             self.n_bad = 0
             self.rms_ema += self.sig_alpha * (rms - self.rms_ema)
             self.lost = False
+            self.last_reg_ok = True
         else:
             self.S, self.PP = S1, P1
             self.n_bad += 1
+            self.last_reg_ok = False
             if self.n_bad >= self.lost_n or q < self.q_lost:
                 self._select()
                 self._relocalise(t, scan)
@@ -446,6 +457,9 @@ class LidarLocalizer:
                 P[2, 2] = self.p0_yaw ** 2
             self._select()
             self.n_bad = 0
+            self.last_reg_ok = True
+        else:
+            self.last_reg_ok = False
         self.q = q
 
 
@@ -503,12 +517,18 @@ class LidarLocDriver:
         self.t0 = None
         self.last_cmd = None
         self._issued = False
+        self.last_obs_valid = False
+        self.loc_state = 'INIT'
+        self.obs_seq = 0
+        self.last_valid_obs_t = None
         self.n_resets += 1
 
     def set_initial_pose(self, x, y, yaw):
         self.pending_pose = (float(x), float(y), float(yaw))
         self.need_init = True
         self.init_tries = 0
+        self.last_obs_valid = False
+        self.loc_state = 'INIT'
 
     @property
     def gt_free(self):
@@ -545,6 +565,8 @@ class LidarLocDriver:
 
     def act(self, scan, x, y, yaw, v, yaw_rate, t):
         t = float(t)
+        self.obs_seq += 1
+        self.last_obs_valid = False
         if self.t0 is None:
             self.t0 = t
         tr = t - self.t0
@@ -557,18 +579,30 @@ class LidarLocDriver:
                     self.loc.init_pose(tr, pose0[0], pose0[1], pose0[2], scan, refine=False)
                     self.pending_pose = None
                     self.stats['init_forced'] = self.stats.get('init_forced', 0) + 1
+                    self.loc_state = 'INIT_FORCED'
+                    self.last_obs_valid = False
                 else:
+                    self.loc_state = 'INIT'
+                    self.last_obs_valid = False
                     return 0.0, 0.0
+            else:
+                self.loc_state = 'OK'
+                self.last_obs_valid = True
+                self.last_valid_obs_t = t
             self.need_init = False
             est = (self.loc.s[0], self.loc.s[1], self.loc.s[2], 0.0, 0.0)
         else:
             t_lat = getattr(self.inner, 't_lat', self.loc.lat0)
             c = getattr(self.inner, 'c_tyre', 1.0) if self.use_inner_c else 1.0
+            step_exc = False
             try:
                 est = self.loc.step(tr, scan, t_lat, c)
-            except (np.linalg.LinAlgError, ValueError, ZeroDivisionError) as exc:
+            except (np.linalg.LinAlgError, ValueError, ZeroDivisionError):
+                step_exc = True
                 s_keep = self.loc.s.copy() if self.loc.s is not None else None
                 self.stats['loc_exc'] = self.stats.get('loc_exc', 0) + 1
+                self.loc_state = 'ERR'
+                self.last_obs_valid = False
                 if s_keep is None or not np.isfinite(s_keep).all():
                     self.need_init = True
                     self.pending_pose = None
@@ -576,12 +610,26 @@ class LidarLocDriver:
                 self.loc._set_all(s_keep, self.loc.P0.copy(), self.loc.delta)
                 self.loc.t_wall = tr
                 est = (s_keep[0], s_keep[1], s_keep[2], s_keep[3], s_keep[4])
-            if self.loc.lost:
-                self.stats['lost_calls'] += 1
-            if self.loc.n_last == 0 and self.last_cmd is not None and not self.shadow:
-                self.stats['dup'] += 1
-                self._issued = False
-                return self.last_cmd
+
+            if not step_exc:
+                if self.loc.lost:
+                    self.stats['lost_calls'] += 1
+                if self.loc.n_last == 0 and self.last_cmd is not None and not self.shadow:
+                    self.stats['dup'] += 1
+                    self._issued = False
+                    self.loc_state = 'DUP'
+                    self.last_obs_valid = False
+                    return self.last_cmd
+                if self.loc.lost:
+                    self.loc_state = 'LOST'
+                    self.last_obs_valid = False
+                elif not self.loc.last_reg_ok:
+                    self.loc_state = 'DEGRADED'
+                    self.last_obs_valid = False
+                else:
+                    self.loc_state = 'OK'
+                    self.last_obs_valid = True
+                    self.last_valid_obs_t = t
 
         loc_ms = (time.perf_counter() - t_a) * 1e3
         self.stats['loc_ms'].append(loc_ms)

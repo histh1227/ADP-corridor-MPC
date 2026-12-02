@@ -334,10 +334,14 @@ class OnlineModelEstimator:
         dyaw = 0.5 * (rf0 + rf) * dtc
         inn_y = wrap_angle(yaw - yawf0 - dyaw)
         yaw_keep = yaw
+        # 이번 호출의 측정이 점프/이상치로 분류되면 (버리든 받아들이든) 그 변위는 실제 운동이 아니므로
+        # 아래 슬립각(beta) 관측 보정에 쓰지 않는다.
+        y_skip = False
         if filt:
             jump_y = abs(inn_y) > 0.5 * self.pose_gate
             outl_y = (not jump_y and self.pose_out > 0.0
                       and abs(inn_y) > self.pose_out * self._innov_sd('yaw', self.q_yaw) + self.yaw_out_floor)
+            y_skip = jump_y or outl_y
             if outl_y and not self.out_yaw:
                 kyw = 0.0
                 self.nstat['yaw'][2] = None
@@ -359,11 +363,13 @@ class OnlineModelEstimator:
         beta_mid = bm if has_mid else None
         x_keep, y_keep = x, y
         p_out = False
+        p_skip = False
         if filt:
             inn = math.hypot(x - px_, y - py_)
             jump = inn > self.pose_gate
             outl = (not jump and self.pose_out > 0.0
                     and inn > self.pose_out * self._innov_sd('pos', self.q_pos) + self.pose_out_floor)
+            p_skip = jump or outl
             if outl and not self.out_pos:
                 kp = 0.0
                 p_out = True
@@ -379,7 +385,8 @@ class OnlineModelEstimator:
         else:
             xf, yf = x, y
         dist = math.hypot(x - x0, y - y0)
-        if self.k_obs > 0 and dist > 0.02 and v > 1.0 and beta_mid is not None and short and not p_out:
+        if (self.k_obs > 0 and dist > 0.02 and v > 1.0 and beta_mid is not None and short
+                and not (p_skip or y_skip)):
             chi = math.atan2(y - y0, x - x0)
             ymid = yawf0 + 0.5 * wrap_angle(yawf - yawf0)
             bmeas = wrap_angle(chi - ymid)

@@ -1,6 +1,14 @@
 """단일 공간(Spatial) LTV-MPC 및 HPIPM(ctypes) 솔버 모듈.
 
 기존 cmpc_berlin_tt.py의 _Hpipm 래퍼, _build_hpipm, _mpc 로직을 분리했다.
+
+시간 대신 레이싱라인 진행거리 s 를 독립변수로 쓰는 횡방향 LTV-MPC 하나만 있다 (모드 전환 없음).
+- 상태 x = [d 횡오프셋, mu 헤딩오차, beta 슬립각, r 요레이트, delta 조향각], 입력 u = 조향 속도
+- 예측 속도 프로파일을 따라 single-track 모델을 선형화하고, 각 구간을 행렬 지수로 정확히 이산화한다
+- 제약: 차체 앞뒤 여러 점(lpts)이 DP 통로 안에 있을 것, 횡가속도 |v*r| <= a_lat_hard (둘 다 소프트 슬랙),
+  |delta| <= STEER_MAX, |u| <= STEER_RATE
+- 비용: DP 경로 추종(q_d), 헤딩오차(q_mu), 레이싱라인 곡률 대비 요레이트 오차(q_a * v^2), 조향 속도(r_w)
+QP 는 casadi 패키지에 들어 있는 libhpipm.so 를 ctypes 로 직접 호출해 푼다 (추가 설치 없음).
 """
 import math
 import os
@@ -111,6 +119,10 @@ class _Hpipm:
         self.iters = C.c_int(0)
 
     def setup_all(self, nbx, nbu, idxbx, idxbu, idxs, Zl, zl, R):
+        """매 주기 값만 바뀌는 행렬(A, B, Q, 제약 등)을 numpy 버퍼로 한 번 할당하고 포인터 배열을 만들어 둔다.
+
+        Numba 커널이 이 버퍼를 직접 채우므로 solve 때 파이썬 쪽 복사나 재할당이 없다.
+        """
         C, N, lib = self.C, self.N, self.lib
         nx, nu, ng, ns = self.nx, self.nu, self.ng, self.ns
         P = lambda arrs: (C.c_void_p * (N + 1))(*[a.ctypes.data if a is not None and a.size else None for a in arrs])
@@ -165,12 +177,14 @@ class _Hpipm:
         self.su = np.zeros((N + 1, 1))
         msz = 64
         self.sbuf = [np.zeros((N + 1, msz)) for _ in range(9)]
-        self.p_sol = [P([self.su[k] for k in range(N + 1)]), P([self.sx[k] for k in range(N + 1)])] +                      [P([b[k] for k in range(N + 1)]) for b in self.sbuf]
+        self.p_sol = ([P([self.su[k] for k in range(N + 1)]), P([self.sx[k] for k in range(N + 1)])]
+                      + [P([b[k] for k in range(N + 1)]) for b in self.sbuf])
         k_ += [self.sbuf, self.p_sol]
         lib.d_ocp_qp_sol_get_all.argtypes = [C.c_void_p] * 12
         lib.d_ocp_qp_sol_get_all.restype = None
 
     def solve_all(self):
+        """버퍼의 QP 를 HPIPM IPM 으로 풀어 (status, 반복 횟수, 상태 궤적)을 반환한다 (status 0 수렴, 1 최대 반복)."""
         lib, C = self.lib, self.C
         lib.d_ocp_qp_set_all(*self.p_all, self.qp)
         lib.d_ocp_qp_ipm_solve(self.qp, self.sol, self.arg, self.ws)
@@ -181,6 +195,8 @@ class _Hpipm:
 
 
 class SpatialLTVMPC:
+    """DP 통로 안에서 조향 속도를 정하는 공간(Spatial) LTV-MPC. 구조와 QP 버퍼는 시작할 때 한 번만 만든다."""
+
     def __init__(self, track, estimator, p: dict):
         self.n = int(p['n'])
         self.ds = float(p['ds'])
@@ -221,6 +237,11 @@ class SpatialLTVMPC:
         self.reset()
 
     def _build_hpipm(self):
+        """N 단계 OCP QP 의 차원, 제약 인덱스, 슬랙 가중치를 정해 HPIPM 솔버를 만든다.
+
+        단계 0 은 초기 상태를 상하한으로 고정하고, 1..N 단계는 조향각 상한 + 통로/횡가속도 소프트 제약을 둔다.
+        통로 슬랙 가중치는 가까운 단계일수록 크게(slack_near, slack_len) 해 당장의 침범을 더 강하게 막는다.
+        """
         N, nl = self.n, len(self.lpts)
         nx = [5] * (N + 1)
         nu = [1] * N + [0]
@@ -243,9 +264,9 @@ class SpatialLTVMPC:
         return hp
 
     def reset(self):
+        """직전 해와 실패 카운터를 비운다 (sol, sol_bad, n_fail, n_resolve 는 주행기가 갱신한다)."""
         self.sol = None
         self.sol_bad = False
-        self.qp_info = None
         self.n_fail = 0
         self.n_resolve = 0
 
@@ -267,8 +288,7 @@ class SpatialLTVMPC:
                   float(self.c_pref), float(self.q_d), float(self.q_mu), float(self.q_a), float(a_lat_hard),
                   tab_plan, hp.bA, hp.bB, hp.bb, hp.bQ, hp.bq, hp.bC, hp.blg, hp.bug, hp.blbx, hp.bubx,
                   cmu, lgc, ugc, dt, float(c_tyre))
-        status, iters, Xs = hp.solve_all()
-        self.qp_info = (iters, status)
+        status, _, Xs = hp.solve_all()
         if status not in (0, 1) or not np.all(np.isfinite(Xs)):
             return None
         return Xs, np.diff(Xs[:, 4]) / dt, _hp_slack_k(Xs, cmu, lgc, ugc), dt

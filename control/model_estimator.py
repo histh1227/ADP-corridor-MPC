@@ -2,6 +2,18 @@
 
 기존 cmpc_berlin_tt.py의 _observe, _predict, _lat_update, _fg_window, _gain,
 _decel_tables, _set_tables, _c_estimate 로직을 분리했다.
+
+입력은 위치 추정기가 준 포즈(x, y, yaw, v, r)와 주행기가 직접 보낸 명령 이력(steer, speed)뿐이다.
+GT, odom, IMU 토픽은 쓰지 않는다. 내부 예측은 시뮬레이터와 같은 0.01 s 스텝으로 적분한다.
+
+추정하는 값:
+- t_lat  : 명령 지연. 제출 설정(LidarLocDriver, 위치추정기 lat_mode='mm')에서는 위치추정기가 추정한 값을 매 호출
+           받아 쓴다. update_latency()(후보 지연마다 속도 응답을 시뮬레이션해 고르는 방식)는 lat_est=True 일 때만 돈다.
+- c_tyre : 타이어 강성 배율. (추가 지연 x 강성) 격자별 요레이트 예측 오차를 누적해 최솟값을 고른다.
+           같이 나오는 lat_extra(추가 지연)는 계산만 하고 예측에는 쓰지 않는다.
+- beta   : 슬립각. single-track 모델 적분 + 이동 방향(atan2) 관측으로 보정한다.
+           포즈가 점프/이상치로 분류된 호출은 그 변위가 실제 운동이 아니므로 관측 보정을 건너뛴다.
+- R      : 포즈 측정 노이즈 분산. 연속 혁신값의 공분산으로 스스로 추정해 필터 이득을 정한다.
 """
 import math
 import numpy as np
@@ -11,12 +23,18 @@ from common.vehicle_params import A_MAX, WB, k_us, wrap_angle
 
 
 class OnlineModelEstimator:
+    """명령 지연·타이어 강성·슬립각·측정 노이즈를 주행 중에 추정하고, 지연을 보상한 미래 상태를 예측한다."""
+
     def __init__(self, p: dict):
+        # 감속 테이블 (제동 시 조향 여유 c_plan / c_emerg 를 지키는 최대 감속)
         self.a_dec = float(p['a_dec'])
         self.c_plan = float(p['c_plan'])
         self.c_emerg = float(p['c_emerg'])
         self.t_react = float(p['t_react'])
+        # 슬립각 관측 이득
         self.k_obs = float(p['k_obs'])
+        # 명령 지연 추정 (t_lat 초기값, 후보 범위, 망각 시간, 전환 히스테리시스).
+        # 제출 설정에서는 LidarLocDriver 가 lat_est=False 로 바꾸고 t_lat 을 위치추정기 값으로 덮어쓴다.
         self.t_lat = float(p['t_lat'])
         self.t_buf = float(p['t_buf'])
         self.lat_est = bool(p['lat_est'])
@@ -28,6 +46,7 @@ class OnlineModelEstimator:
         self.lat_hyst = float(p['lat_hyst'])
         self.lat_noise_floor = bool(p['lat_noise_floor'])
         self.c_tyre = float(p['c_tyre'])
+        # 포즈 필터 (노이즈 R 자동 추정, 프로세스 노이즈 하한, 점프/이상치 게이트)
         self.pose_filt = bool(p['pose_filt'])
         self.noise_alpha = float(p['noise_alpha'])
         self.noise_n0 = int(p['noise_n0'])
@@ -40,6 +59,7 @@ class OnlineModelEstimator:
         self.pose_out = float(p['pose_out'])
         self.pose_out_floor = float(p['pose_out_floor'])
         self.yaw_out_floor = float(p['yaw_out_floor'])
+        # 타이어 강성 추정 (강성 격자 c_grid x 추가 지연 격자 l_grid, 사전값 가중치)
         self.c_adapt = bool(p['c_adapt'])
         self.c_grid = tuple(p['c_grid'])
         self.c_tau = float(p['c_tau'])
@@ -48,7 +68,10 @@ class OnlineModelEstimator:
         self.l_grid = tuple(p['l_grid'])
         self.l_prior = float(p['l_prior'])
         self.c_tables = bool(p['c_tables'])
+        # 호출 주기 및 처리 지연(stall) 감지
         self.t_call = float(p['t_call'])
+        # 명령 추종 검사: 추정값이 차량 응답과 어긋나면 마지막으로 검증된 값으로 되돌린다
+        # (berlin 프로필은 fg_check=false 라 제출 설정에서는 실행되지 않는다)
         self.fg_check = bool(p['fg_check'])
         self.fg_win = float(p['fg_win'])
         self.fg_thr = float(p['fg_thr'])
@@ -57,6 +80,7 @@ class OnlineModelEstimator:
         self.fg_n = int(p['fg_n'])
         self.stall_db = float(p['stall_db'])
         self.stall_min = float(p['stall_min'])
+        # 지연이 l0 -> l1 로 늘면 횡가속도 한계를 a_lat -> a1 로 선형으로 낮춘다
         self.lat_alat = p['lat_alat']
 
         self.tab_v = np.arange(0.0, 15.0001, 0.05)
@@ -69,7 +93,6 @@ class OnlineModelEstimator:
         self.lat_J = np.zeros(self.lat_c.size)
         self.lat_j = int(np.argmin(np.abs(self.lat_c - self.t_lat)))
         self.lat_W = 0.0
-        self.n_foreign = 0
 
         self.t_period = float(self.t_call)
         self.gaps = []
@@ -87,6 +110,11 @@ class OnlineModelEstimator:
         self.reset()
 
     def _decel_tables(self, c):
+        """속도별 최대 감속(계획용, 비상용)과 정지거리 테이블을 타이어 강성 c 기준으로 만든다.
+
+        제동하면 앞바퀴 하중이 늘어 언더스티어 계수가 바뀌므로, 조향 여유 비율(c_plan, c_emerg)을
+        지키는 가장 강한 감속을 속도마다 찾는다.
+        """
         ag = np.linspace(-A_MAX, 0.0, 952)
         fac = WB + k_us(ag, c)[None, :] * self.tab_v[:, None] ** 2
         out = []
@@ -99,6 +127,7 @@ class OnlineModelEstimator:
         return out
 
     def set_tables(self, c):
+        """미리 만든 강성 격자 테이블을 선형 보간해 현재 강성 c 의 감속 테이블로 바꾼다 (변화가 작으면 생략)."""
         if self.tab_c is not None and abs(c - self.tab_c) < 0.005:
             return
         g = self.tabs_c
@@ -111,6 +140,7 @@ class OnlineModelEstimator:
         self.tab_c = c
 
     def reset(self):
+        """랩/위치 리셋 시 필터 상태를 비운다. 학습한 지연·강성은 유지하고, 검증 대기 중이면 스냅샷으로 되돌린다."""
         sn = getattr(self, 'fg_sn', None)
         if sn is not None:
             self.lat_J, self.lat_j, self.t_lat, self.lat_W = sn[0].copy(), sn[1], sn[2], sn[3]
@@ -151,6 +181,7 @@ class OnlineModelEstimator:
         self.out_yaw = False
 
     def trim_history(self, t: float):
+        """지연 시뮬레이션에 필요한 구간(0.3 s + 최대 지연)보다 오래된 명령을 버린다."""
         k_old = 0
         while k_old + 1 < len(self.hist) and self.hist[k_old + 1][0] < t - 0.3 - self.lat_max:
             k_old += 1
@@ -158,9 +189,14 @@ class OnlineModelEstimator:
         self._H = np.array(self.hist, dtype=np.float64).reshape(len(self.hist), 3)
 
     def record_command(self, t: float, steer: float, speed: float):
+        """주행기가 보낸 명령을 이력에 남긴다 (지연 추정과 예측의 유일한 입력 이력)."""
         self.hist.append((t, steer, speed))
 
     def update_timing_and_alat(self, t: float, base_a_lat: float, base_a_lat_hard: float):
+        """호출 간격을 측정하고, 처리 지연(stall)과 추정 명령 지연에 따라 횡가속도 한계를 낮춰 반환한다.
+
+        지연이 크면 같은 곡률에서도 조향이 늦게 들어가 바깥으로 밀리므로 코너 속도를 줄인다.
+        """
         gap = None if self.t_last_call is None else t - self.t_last_call
         self.t_last_call = t
         a_lat = base_a_lat
@@ -184,10 +220,16 @@ class OnlineModelEstimator:
         return a_lat, a_lat_hard
 
     def _noise_R(self, key):
+        """표본이 충분히 쌓였을 때의 측정 노이즈 분산 추정값 (부족하면 0)."""
         st = self.nstat[key]
         return max(-st[1], 0.0) if st[3] >= self.noise_n0 else 0.0
 
     def update_latency(self, t: float, v: float):
+        """후보 지연(lat_c)마다 명령 이력으로 속도 응답을 시뮬레이션하고, 실제 속도와의 오차가 가장 작은 지연을 고른다.
+
+        오차는 지수 망각(lat_tau)으로 누적하고, 노이즈 바닥(R)을 넘는 개선이 있을 때만 바꾼다(히스테리시스).
+        lat_est=True 일 때만 불린다 (제출 설정에서는 위치추정기가 t_lat 을 정하므로 실행되지 않음).
+        """
         prev, self.lat_prev = self.lat_prev, (t, v)
         if prev is None or not self.hist:
             return
@@ -215,9 +257,11 @@ class OnlineModelEstimator:
         self.t_lat = float(self.lat_c[self.lat_j])
 
     def _fg_snap(self):
+        """현재 지연·강성 추정 상태의 스냅샷."""
         return (self.lat_J.copy(), self.lat_j, self.t_lat, self.lat_W, self.cg_J.copy(), self.c_tyre, self.lat_extra)
 
     def _fg_start(self, t, v, sn=None):
+        """명령 추종 검사 창을 새로 연다."""
         if sn is None:
             sn = self.fg_sn if getattr(self, 'fg_sn', None) is not None else self._fg_snap()
         self.fg_sn = sn
@@ -226,6 +270,10 @@ class OnlineModelEstimator:
         self.fg_ne = 0
 
     def check_command_following(self, t: float, v: float):
+        """일정 창(fg_win) 동안 추정 모델의 응답이 실제 속도·요레이트와 맞는지 검사한다.
+
+        어긋나면 마지막으로 검증된 스냅샷으로 되돌리고, fg_n 번 연속 맞으면 현재 값을 새 스냅샷으로 삼는다.
+        """
         g = self.fg
         if not self.hist or v < 0.5:
             self.fg = None
@@ -247,13 +295,11 @@ class OnlineModelEstimator:
             return
         ev = float(np.min(np.abs(v - vO)))
         er = math.sqrt(float(np.min(self.fg_e2)) / self.fg_ne) if self.fg_ne > 0 else 0.0
-        self.fg_diag = (ev, er)
         thr = self.fg_thr + self.fg_k * math.sqrt(self._noise_R('v'))
         thr_r = self.fg_thr_r + self.fg_k * math.sqrt(self._noise_R('r'))
         if ev > thr or er > thr_r:
             self.lat_J, self.lat_j, self.t_lat, self.lat_W = sn[0].copy(), sn[1], sn[2], sn[3]
             self.cg_J, self.c_tyre, self.lat_extra = sn[4].copy(), sn[5], sn[6]
-            self.n_foreign += 1
             self.fg_ok = 0
         else:
             self.fg_ok += 1
@@ -262,6 +308,10 @@ class OnlineModelEstimator:
         self._fg_start(t, v, sn)
 
     def _gain(self, key, e, qmin):
+        """혁신값으로 노이즈 통계를 갱신하고 정상상태 칼만 이득 P/(P+R)를 반환한다.
+
+        측정 노이즈가 백색이면 연속 혁신의 공분산이 -R 이 되는 성질로 R 을 추정한다.
+        """
         st = self.nstat[key]
         a = self.noise_alpha
         if st[2] is not None:
@@ -277,6 +327,7 @@ class OnlineModelEstimator:
         return P / (P + R)
 
     def _innov_sd(self, key, qmin):
+        """현재 노이즈 추정값 기준 혁신 표준편차 (이상치 게이트 기준)."""
         st = self.nstat[key]
         R = self._noise_R(key)
         q = max(st[0] - 2.0 * R, qmin)
@@ -285,6 +336,7 @@ class OnlineModelEstimator:
 
     @staticmethod
     def _parab_min(g, J):
+        """격자 비용 J 의 최솟값 주변 세 점에 포물선을 맞춰 격자 사이의 최솟값 위치를 구한다."""
         k = min(max(int(np.argmin(J)), 1), g.size - 2)
         j0, j1, j2 = J[k - 1], J[k], J[k + 1]
         den = j0 - 2.0 * j1 + j2
@@ -292,11 +344,18 @@ class OnlineModelEstimator:
         return float(min(max(x, g[0]), g[-1]))
 
     def _c_estimate(self):
+        """(추가 지연 x 강성) 격자 비용에 사전값을 더해 타이어 강성 배율을 추정한다."""
         J = self.cg_J.reshape(self.l_grid_v.size, self.c_grid_v.size) + self.cg_prior
         self.lat_extra = self._parab_min(self.l_grid_v, J.min(axis=1))
         return self._parab_min(self.c_grid_v, J.min(axis=0))
 
     def observe(self, t, x, y, yaw, v, r):
+        """위치 추정 결과를 명령 기반 모델 예측과 합쳐 필터링된 (x, y, yaw, v, r)을 반환한다.
+
+        명령 지연을 반영해 직전 관측부터 0.01 s 스텝으로 적분한 예측과 측정을 칼만 이득으로 섞고,
+        큰 점프는 그대로 받아들이며 한 번 튀는 이상치는 한 스텝 무시한다. 슬립각과 강성 추정도 여기서 갱신한다
+        (점프/이상치로 분류된 호출에서는 슬립각 관측 보정을 하지 않는다).
+        """
         if self.last is None:
             self.last = (t, x, y, yaw, v, r)
             self.lastf = (x, y, yaw, v, r)
@@ -334,10 +393,14 @@ class OnlineModelEstimator:
         dyaw = 0.5 * (rf0 + rf) * dtc
         inn_y = wrap_angle(yaw - yawf0 - dyaw)
         yaw_keep = yaw
+        # 이번 호출의 측정이 점프/이상치로 분류되면 (버리든 받아들이든) 그 변위는 실제 운동이 아니므로
+        # 아래 슬립각(beta) 관측 보정에 쓰지 않는다.
+        y_skip = False
         if filt:
             jump_y = abs(inn_y) > 0.5 * self.pose_gate
             outl_y = (not jump_y and self.pose_out > 0.0
                       and abs(inn_y) > self.pose_out * self._innov_sd('yaw', self.q_yaw) + self.yaw_out_floor)
+            y_skip = jump_y or outl_y
             if outl_y and not self.out_yaw:
                 kyw = 0.0
                 self.nstat['yaw'][2] = None
@@ -359,11 +422,13 @@ class OnlineModelEstimator:
         beta_mid = bm if has_mid else None
         x_keep, y_keep = x, y
         p_out = False
+        p_skip = False
         if filt:
             inn = math.hypot(x - px_, y - py_)
             jump = inn > self.pose_gate
             outl = (not jump and self.pose_out > 0.0
                     and inn > self.pose_out * self._innov_sd('pos', self.q_pos) + self.pose_out_floor)
+            p_skip = jump or outl
             if outl and not self.out_pos:
                 kp = 0.0
                 p_out = True
@@ -379,7 +444,8 @@ class OnlineModelEstimator:
         else:
             xf, yf = x, y
         dist = math.hypot(x - x0, y - y0)
-        if self.k_obs > 0 and dist > 0.02 and v > 1.0 and beta_mid is not None and short and not p_out:
+        if (self.k_obs > 0 and dist > 0.02 and v > 1.0 and beta_mid is not None and short
+                and not (p_skip or y_skip)):
             chi = math.atan2(y - y0, x - x0)
             ymid = yawf0 + 0.5 * wrap_angle(yawf - yawf0)
             bmeas = wrap_angle(chi - ymid)
@@ -407,6 +473,7 @@ class OnlineModelEstimator:
         return xf, yf, yawf, vf, rf
 
     def predict(self, t, x, y, yaw, v, r, t_pred):
+        """이미 보낸 명령과 추정 지연으로 t_pred 초 뒤 상태를 예측한다 (MPC 초기 상태로 사용)."""
         return _predict_k(
             self._H, float(self.t_lat), float(self.t_buf), float(t), float(x), float(y),
             float(yaw), float(v), float(r), float(t_pred), float(self.delta_est),
@@ -414,9 +481,11 @@ class OnlineModelEstimator:
         )
 
     def abrake(self, tab, v: float) -> float:
+        """감속 테이블에서 속도 v 의 최대 감속을 읽는다 (0.05 m/s 간격)."""
         return tab[min(int(max(v, 0.0) * 20.0), tab.size - 1)]
 
     def dstop(self, v: float) -> float:
+        """속도 v 에서의 정지 거리 (반응 시간 t_react 동안 이동한 거리 포함)."""
         if v <= 0:
             return 0.0
         return float(np.interp(v, self.tab_v, self.tab_dstop)) + v * self.t_react

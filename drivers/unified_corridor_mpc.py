@@ -3,7 +3,7 @@ import sys
 import numpy as np
 
 from common.numba_kernels import _abrk, _cmd_sim, _plan_prep_k
-from common.vehicle_params import BOX_HW, KP_ACC, KP_BRK, LIDAR_X, STEER_MAX, wrap_angle
+from common.vehicle_params import BOX_HW, K_US0, KP_ACC, KP_BRK, LIDAR_X, STEER_MAX, WB, wrap_angle
 from control.model_estimator import OnlineModelEstimator
 from control.spatial_mpc import SpatialLTVMPC
 from control.speed_profiler import SpeedProfiler
@@ -30,7 +30,7 @@ class UnifiedCorridorMPC:
             acc_corner_min=1.0,
             # 제동 포락선 (0 이면 기존 테이블): 계획 brk_a/brk_kay/brk_ay0/brk_v0, 비상 brk_em/brk_jon,
             # 비상 제동의 횡가속도 상한(brk_em_ay), 저크 규칙(em_ay, j_ay_hi, j_steer_hi, j_hi)
-            brk_a=0.0, brk_kay=0.1, brk_ay0=8.0, brk_v0=6.0, brk_em=0.0, brk_jon=120.0, brk_em_ay=False,
+            brk_a=0.0, brk_kay=0.1, brk_ay0=8.0, brk_v0=6.0, brk_em=0.0, brk_jon=120.0, brk_em_ay=False, brk_look=0.0,
             em_ay=0.0, j_ay_hi=0.0, j_steer_hi=0.85, j_hi=60.0,
             m_vis=0.15, m_blk=0.30, jerk=60.0, v_min_plan=0.8, vis_tol=0.12, vis_start=0.6,
             t_react=0.04, v_end_scale=1.0, v_vis_safe=2.0,
@@ -418,6 +418,12 @@ class UnifiedCorridorMPC:
         v_tgt = float(np.interp(s_ahead + shift_s, cum, vprof))
         a_em = est.abrake(est.tab_emerg, vv)
         ay_m = abs(vv * yaw_rate)
+        if self.brk_look > 0.0:
+            # 앞으로 brk_look 안의 계획 조향이 요구하는 횡가속도 (제동 중 선회 진입 대비)
+            wk = cum <= shift_s + self.brk_look
+            if np.any(wk):
+                dmax = float(np.max(np.abs(Xs[:cum.size][wk, 4])))
+                ay_m = max(ay_m, vv * vv * dmax / (WB + K_US0 * vv * vv))
         if self.brk_em_ay and self.brk_a > 0.0:
             # 횡가속도가 클 때 비상 제동은 계획 제동 포락선을 넘지 않는다
             a_em = min(a_em, _abrk(est.tab_plan, vv, ay_m, self.speed_profiler.brk))

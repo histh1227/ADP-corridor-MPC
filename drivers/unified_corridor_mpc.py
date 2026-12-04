@@ -2,7 +2,7 @@ import math
 import sys
 import numpy as np
 
-from common.numba_kernels import _cmd_sim, _plan_prep_k
+from common.numba_kernels import _abrk, _cmd_sim, _plan_prep_k
 from common.vehicle_params import BOX_HW, KP_ACC, KP_BRK, LIDAR_X, STEER_MAX, wrap_angle
 from control.model_estimator import OnlineModelEstimator
 from control.spatial_mpc import SpatialLTVMPC
@@ -28,6 +28,10 @@ class UnifiedCorridorMPC:
             # 속도 및 종방향
             v_max=8.5, a_lat=7.5, a_lat_hard=7.5, a_acc=6.0, a_dec=9.0, c_plan=0.6, c_emerg=0.3,
             acc_corner_min=1.0,
+            # 제동 포락선 (0 이면 기존 테이블): 계획 brk_a/brk_kay/brk_ay0/brk_v0, 비상 brk_em/brk_jon,
+            # 비상 제동의 횡가속도 상한(brk_em_ay), 저크 규칙(em_ay, j_ay_hi, j_steer_hi, j_hi)
+            brk_a=0.0, brk_kay=0.1, brk_ay0=8.0, brk_v0=6.0, brk_em=0.0, brk_jon=120.0, brk_em_ay=False,
+            em_ay=0.0, j_ay_hi=0.0, j_steer_hi=0.85, j_hi=60.0,
             m_vis=0.15, m_blk=0.30, jerk=60.0, v_min_plan=0.8, vis_tol=0.12, vis_start=0.6,
             t_react=0.04, v_end_scale=1.0, v_vis_safe=2.0,
             v_vis_hi=-1.0, k_los=1.0, t_los=0.10, r_los=0.05, w_los=0.0,
@@ -151,6 +155,7 @@ class UnifiedCorridorMPC:
         self.plan = None
         self.phase = 0
         self.a_cmd = 0.0
+        self.steer_prev = 0.0
         self.t_prev_cmd = None
         self.t_off = None
         self.t_int = None
@@ -412,6 +417,10 @@ class UnifiedCorridorMPC:
         s_ahead = max(0.3, vv * 0.10)
         v_tgt = float(np.interp(s_ahead + shift_s, cum, vprof))
         a_em = est.abrake(est.tab_emerg, vv)
+        ay_m = abs(vv * yaw_rate)
+        if self.brk_em_ay and self.brk_a > 0.0:
+            # 횡가속도가 클 때 비상 제동은 계획 제동 포락선을 넘지 않는다
+            a_em = min(a_em, _abrk(est.tab_plan, vv, ay_m, self.speed_profiler.brk))
 
         if vv < 0.15 and (emergency or s_block is not None):
             if self.t_stop is None:
@@ -440,6 +449,11 @@ class UnifiedCorridorMPC:
 
         dt_c = 0.02 if self.t_prev_cmd is None else min(0.1, max(0.005, t - self.t_prev_cmd))
         j_dn = self.jerk if (self.em_jerk is None or not emergency) else self.em_jerk
+        if self.em_ay > 0.0 and emergency and (self.a_cmd > 0.0 or ay_m > self.em_ay):
+            # 가속 -> 제동 전환과 큰 횡가속도에서의 급제동은 하중 반전으로 스핀을 만든다: 계획 저크로 제한
+            j_dn = min(j_dn, self.jerk)
+        if self.j_ay_hi > 0.0 and (ay_m >= self.j_ay_hi or abs(self.steer_prev) >= self.j_steer_hi * STEER_MAX):
+            j_dn = min(j_dn, self.j_hi)
         a_des = min(max(a_des, self.a_cmd - j_dn * dt_c), self.a_cmd + self.jerk * dt_c)
         self.t_prev_cmd = t
         self.a_cmd = a_des
@@ -458,6 +472,7 @@ class UnifiedCorridorMPC:
         tcum = np.concatenate([[0.0], np.cumsum(dts)])
         steer = float(np.interp(est.t_period + shift_t, tcum, Xs[:, 4]))
         steer = min(max(steer, -STEER_MAX), STEER_MAX)
+        self.steer_prev = steer
 
         # 저속 안전 가드 (전진 전용, 후진 원호 탐색 제거됨)
         veto = self.mu_max > 0.0 and speed > 0.0 and abs(mu0) > self.mu_max

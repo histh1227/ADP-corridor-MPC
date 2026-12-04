@@ -2,7 +2,7 @@ import math
 import sys
 import numpy as np
 
-from common.numba_kernels import _abrk, _cmd_sim, _plan_prep_k
+from common.numba_kernels import _abrk, _acc_steer, _cmd_sim, _plan_prep_k
 from common.vehicle_params import A_MAX, BOX_HW, K_US0, KP_ACC, KP_BRK, LIDAR_X, STEER_MAX, WB, wrap_angle
 from control.model_estimator import OnlineModelEstimator
 from control.spatial_mpc import SpatialLTVMPC
@@ -27,7 +27,7 @@ class UnifiedCorridorMPC:
         p = dict(
             # 속도 및 종방향
             v_max=8.5, a_lat=7.5, a_lat_hard=7.5, a_acc=6.0, a_dec=9.0, c_plan=0.6, c_emerg=0.3,
-            acc_corner_min=1.0,
+            acc_corner_min=1.0, c_acc=0.0, acc_floor=2.0,
             # 제동 포락선 (0 이면 기존 테이블): 계획 brk_a/brk_kay/brk_ay0/brk_v0, 비상 brk_em/brk_jon,
             # 비상 제동의 횡가속도 상한(brk_em_ay), 비상 제동 명령 배율(em_gain), 저크 규칙(em_ay, j_ay_hi, j_steer_hi, j_hi)
             brk_a=0.0, brk_kay=0.1, brk_ay0=8.0, brk_v0=6.0, brk_em=0.0, brk_jon=120.0, brk_em_ay=False, brk_look=0.0,
@@ -285,7 +285,8 @@ class UnifiedCorridorMPC:
                 emergency = False
                 vprof = np.minimum(vprof, self.soft_em_v)
         return dict(t=t, st=st, Xs=Xs, dts=dts, vprof=vprof, cum=cum, emergency=emergency,
-                    slack=slack, s_vis=s_vis, bad=bad, acc=acc_mpc, failed=out is None)
+                    slack=slack, s_vis=s_vis, bad=bad, acc=acc_mpc, failed=out is None,
+                    ka=self.speed_profiler.ka)
 
     def act(self, scan, x, y, yaw, v, yaw_rate, t):
         x, y, yaw, v, yaw_rate, t = float(x), float(y), float(yaw), float(v), float(yaw_rate), float(t)
@@ -451,6 +452,12 @@ class UnifiedCorridorMPC:
             if a_des > 0:
                 load = min(1.0, abs(vv * yaw_rate) / self.a_lat)
                 a_des = min(a_des, self.a_acc * max(self.acc_corner_min, 1.0 - load * load))
+                if self.c_acc > 0.0 and plan['ka'] is not None:
+                    kap = max(float(np.interp(shift_s, cum, plan['ka'])),
+                              float(np.interp(shift_s + s_ahead, cum, plan['ka'])))
+                    a_des = min(a_des, _acc_steer(kap, vv, float(self.a_acc), float(self.c_acc),
+                                                  float(self.acc_floor), float(est.c_tyre),
+                                                  self.speed_profiler.k1tab, self.speed_profiler.atab))
             if creep:
                 a_des = (self.creep_v - vv) * 4.0
             a_des = min(max(a_des, -a_em), self.a_acc)

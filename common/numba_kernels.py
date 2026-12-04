@@ -120,6 +120,52 @@ def _fwd(v, dpl, v0, a_acc, tab_emerg):
 
 
 @njit(cache=True)
+def _acc_steer(kap, v, a_acc, c_acc, a_floor, c_ty, k1tab, atab):
+    """Largest acceleration whose load transfer keeps the steady-state steering on curvature kap within
+    c_acc * STEER_MAX: |kap| (WB + k_us(a) v^2) <= c_acc STEER_MAX, with k_us(a, c) = k1(a) / c increasing in a
+    (accelerating unloads the front axle).  Never below a_floor, never above a_acc."""
+    if c_acc <= 0.0:
+        return a_acc
+    k = abs(kap)
+    if k < 1e-4 or v < 0.1:
+        return a_acc
+    q = c_ty * (c_acc * STEER_MAX / k - WB) / (v * v)
+    n = k1tab.shape[0]
+    if q >= k1tab[n - 1]:
+        a = atab[n - 1]
+    elif q <= k1tab[0]:
+        a = atab[0]
+    else:
+        a = _interp1(q, k1tab, atab)
+    if a > a_acc:
+        a = a_acc
+    if a < a_floor:
+        a = a_floor
+    return a
+
+
+@njit(cache=True)
+def _fwd_s(v, dpl, v0, a_acc, tab_emerg, kap, c_acc, a_floor, c_ty, k1tab, atab):
+    """_fwd with the per-station steering-margin acceleration limit (_acc_steer at the station's speed)."""
+    N1 = v.shape[0]
+    vf = v.copy()
+    vf[0] = min(v[0], max(v0, 0.0))
+    for i in range(N1 - 1):
+        a = _acc_steer(kap[i], vf[i], a_acc, c_acc, a_floor, c_ty, k1tab, atab)
+        g = math.sqrt(vf[i] * vf[i] + 2.0 * a * dpl[i])
+        vf[i + 1] = min(v[i + 1], g)
+    vpred = vf.copy()
+    vb = v0
+    nt = tab_emerg.shape[0]
+    for i in range(N1):
+        vpred[i] = max(vf[i], vb)
+        if i < N1 - 1:
+            ab = tab_emerg[min(int(max(vb, 0.0) * 20.0), nt - 1)]
+            vb = math.sqrt(max(vb * vb - 2.0 * ab * dpl[i], 0.0))
+    return vf, vpred
+
+
+@njit(cache=True)
 def _cmd_sim(vprof, cum, dpl, v0, a0, a_acc, jerk, tab_emerg, t_call):
     N = dpl.shape[0]
     vs = np.empty(N + 1)
@@ -1247,7 +1293,7 @@ def _los_env(xs, ys, hd, cum, hid, scan, lx, ly, yaw, v0, t_react, m_vis, k_los,
 @njit(cache=True)
 def _speed_k(st, d, mu, beta, kr, v0, scan, lx, ly, yaw, s_block, fx, fy, fnx, fny, fpsi, fvx, L, fds, ds, v_max,
              a_lat, v_end_scale, a_acc, vis_tol, vis_start, m_vis, m_blk, t_react, v_vis_safe, tab_plan, tab_emerg,
-             tab_dstop, tab_v, v_vis_hi, k_los, t_los, r_los, w_los, brk):
+             tab_dstop, tab_v, v_vis_hi, k_los, t_los, r_los, w_los, c_acc, a_floor, c_ty, k1tab, atab, brk):
     N1 = st.shape[0]
     N = N1 - 1
     nf = fx.shape[0]
@@ -1364,12 +1410,12 @@ def _speed_k(st, d, mu, beta, kr, v0, scan, lx, ly, yaw, s_block, fx, fy, fnx, f
                 if reach <= 0:
                     e = 0.0
             v[i] = min(v[i], e)
-    vprof, vpred = _fwd(v, dpl, v0, a_acc, tab_emerg)
+    vprof, vpred = _fwd_s(v, dpl, v0, a_acc, tab_emerg, ka, c_acc, a_floor, c_ty, k1tab, atab)
     acc = np.empty(N)
     for i in range(N):
         a = (vpred[i + 1] * vpred[i + 1] - vpred[i] * vpred[i]) / (2 * dpl[i])
         acc[i] = min(max(a, -A_MAX), A_MAX)
-    return vprof, vpred, acc, dpl, kv, v[0], cum
+    return vprof, vpred, acc, dpl, kv, v[0], cum, ka
 
 
 @njit(cache=True)

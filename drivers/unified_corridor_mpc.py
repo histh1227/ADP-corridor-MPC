@@ -30,6 +30,7 @@ class UnifiedCorridorMPC:
             acc_corner_min=1.0,
             m_vis=0.15, m_blk=0.30, jerk=60.0, v_min_plan=0.8, vis_tol=0.12, vis_start=0.6,
             t_react=0.04, v_end_scale=1.0, v_vis_safe=2.0,
+            v_vis_hi=-1.0, k_los=1.0, t_los=0.10, r_los=0.05,
             # 기하 여유
             m_hard=0.04, m_hard_v=0.006, c_pref=0.12, wall_clear=0.16, wall_clear_v=0.02,
             wall_clear_vmax=4.0, wall_pref=0.28, obs_pad_s=0.06, obs_pad_d=0.02,

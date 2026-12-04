@@ -8,7 +8,7 @@ import numpy as np
 
 from common.vehicle_params import (
     A_MAX, ANG_INC, ANG_MIN, BOX_FRONT, CSF_, CSR_, G_, HCG_, I_, K_US0,
-    KP_ACC, KP_BRK, LF_, LR_, M_, MU_, STEER_MAX, STEER_RATE, V_SWITCH, WB,
+    KP_ACC, KP_BRK, LF_, LR_, LIDAR_X, M_, MU_, STEER_MAX, STEER_RATE, V_SWITCH, WB,
 )
 
 try:
@@ -1093,9 +1093,116 @@ def _boxes_k(active, act_ok, act_s, act_x, act_y, act_d, MW, W, s_car, L, win_hi
 
 
 @njit(cache=True)
+def _seg_clear(ox, oy, tx, ty, px, py, m, r):
+    """True when no scan point lies within r of the open segment O->T (points within 0.15 m of T are ignored)."""
+    dx = tx - ox
+    dy = ty - oy
+    l2 = dx * dx + dy * dy
+    if l2 < 1e-6:
+        return True
+    ln = math.sqrt(l2)
+    t_hi = 1.0 - 0.15 / ln
+    xlo = min(ox, tx) - r
+    xhi = max(ox, tx) + r
+    ylo = min(oy, ty) - r
+    yhi = max(oy, ty) + r
+    r2 = r * r
+    for k in range(m):
+        qx = px[k]
+        qy = py[k]
+        if qx < xlo or qx > xhi or qy < ylo or qy > yhi:
+            continue
+        ex = qx - ox
+        ey = qy - oy
+        t = (ex * dx + ey * dy) / l2
+        if t <= 0.0 or t >= t_hi:
+            continue
+        cx = ex - t * dx
+        cy = ey - t * dy
+        if cx * cx + cy * cy < r2:
+            return False
+    return True
+
+
+@njit(cache=True)
+def _los_env(xs, ys, hd, cum, hid, scan, lx, ly, yaw, v0, t_react, m_vis, k_los, t_los, r_los, tab_dstop, tab_v):
+    """Sight envelope from the predicted gap at first sight.
+
+    For every plan station j hidden in the current scan, a box face at j becomes visible once the ray from the LiDAR
+    at a later plan station i clears all current scan returns (the walls that hide it now).  The gap left at that
+    moment, G = cum[j] - cum[i] - BOX_FRONT - m_vis, allows the speed k_los * v_stop(G) at station i, where
+    v_stop(G) solves v t_los + dstop(v) = G.  Returns the braking envelope that meets all these (station, speed)
+    targets (inf where unconstrained)."""
+    N1 = xs.shape[0]
+    out = np.full(N1, np.inf)
+    rmax = cum[N1 - 1] + 1.0
+    xlo = xs[0]
+    xhi = xs[0]
+    ylo = ys[0]
+    yhi = ys[0]
+    for i in range(N1):
+        xlo = min(xlo, xs[i])
+        xhi = max(xhi, xs[i])
+        ylo = min(ylo, ys[i])
+        yhi = max(yhi, ys[i])
+    xlo -= 1.0
+    xhi += 1.0
+    ylo -= 1.0
+    yhi += 1.0
+    nb = scan.shape[0]
+    px = np.empty(nb)
+    py = np.empty(nb)
+    m = 0
+    for b in range(nb):
+        r = scan[b]
+        if not (r > 0.05 and r < rmax):
+            continue
+        a = yaw + ANG_MIN + b * ANG_INC
+        qx = lx + r * math.cos(a)
+        qy = ly + r * math.sin(a)
+        if qx < xlo or qx > xhi or qy < ylo or qy > yhi:
+            continue
+        px[m] = qx
+        py[m] = qy
+        m += 1
+    nt = tab_v.shape[0]
+    gtab = np.empty(nt)
+    for q in range(nt):
+        gtab[q] = tab_v[q] * t_los + tab_dstop[q]
+    for j in range(1, N1):
+        if not hid[j]:
+            continue
+        # first station from which j is in sight (bisection: the view of j opens once as the car approaches)
+        ist = j
+        hi = j - 1
+        if hi >= 1 and _seg_clear(xs[hi] + LIDAR_X * math.cos(hd[hi]), ys[hi] + LIDAR_X * math.sin(hd[hi]),
+                                  xs[j], ys[j], px, py, m, r_los):
+            lo = 0
+            while hi - lo > 1:
+                mid = (lo + hi) >> 1
+                if _seg_clear(xs[mid] + LIDAR_X * math.cos(hd[mid]), ys[mid] + LIDAR_X * math.sin(hd[mid]),
+                              xs[j], ys[j], px, py, m, r_los):
+                    hi = mid
+                else:
+                    lo = mid
+            ist = hi
+        g = cum[j] - cum[ist] - BOX_FRONT - m_vis
+        vt = k_los * _interp1(max(g, 0.0), gtab, tab_v) if g > 0.0 else 0.0
+        dst = _interp1(vt, tab_v, tab_dstop)
+        for i in range(ist + 1):
+            reach = cum[ist] - cum[i] - v0 * t_react
+            e = _interp1(max(reach, 0.0) + dst, tab_dstop, tab_v)
+            if reach <= 0.0:
+                e = min(e, vt)
+            if e < out[i]:
+                out[i] = e
+    return out
+
+
+@njit(cache=True)
 def _speed_k(st, d, mu, beta, kr, v0, scan, lx, ly, yaw, s_block, fx, fy, fnx, fny, fpsi, fvx, L, fds, ds, v_max,
              a_lat, v_end_scale, a_acc, vis_tol, vis_start, m_vis, m_blk, t_react, v_vis_safe, tab_plan, tab_emerg,
-             tab_dstop, tab_v):
+             tab_dstop, tab_v, v_vis_hi, k_los, t_los, r_los):
     N1 = st.shape[0]
     N = N1 - 1
     nf = fx.shape[0]
@@ -1144,6 +1251,8 @@ def _speed_k(st, d, mu, beta, kr, v0, scan, lx, ly, yaw, s_block, fx, fy, fnx, f
     vlim[N] = min(vlim[N], v_end)
     v = _passes(vlim, dpl, tab_plan)
     kv = -1
+    los = v_vis_hi > v_vis_safe
+    hid = np.zeros(N1, dtype=np.bool_)
     for i in range(N1):
         dx = xs[i] - lx
         dy = ys[i] - ly
@@ -1155,8 +1264,11 @@ def _speed_k(st, d, mu, beta, kr, v0, scan, lx, ly, yaw, s_block, fx, fy, fnx, f
         meas = _fmin2(_fmin2(scan[bb - 1], scan[bb]), scan[bb + 1])
         vis = (inview and meas >= rng - vis_tol) or cum[i] < vis_start
         if not vis:
-            kv = i
-            break
+            hid[i] = True
+            if kv < 0:
+                kv = i
+            if not los:
+                break
     has_stop = False
     stop_at = 0.0
     sb = 0.0
@@ -1175,12 +1287,26 @@ def _speed_k(st, d, mu, beta, kr, v0, scan, lx, ly, yaw, s_block, fx, fy, fnx, f
     if has_stop:
         vis_env = v_vis_safe > 0.0 and kv >= 0 and ((not blk) or st[kv] < s_block)
         ds_ = _interp1(v_vis_safe, tab_v, tab_dstop)
+        # generalised sight envelope: between the edge-stop rule at v_vis_safe (floor) and at v_vis_hi (ceiling),
+        # the allowed speed follows from the gap a hidden box would leave when the scan geometry first reveals it
+        los_env = los and vis_env
+        ds_hi = 0.0
+        elos = np.empty(0)
+        if los_env:
+            ds_hi = _interp1(v_vis_hi, tab_v, tab_dstop)
+            elos = _los_env(xs, ys, hd, cum, hid, scan, lx, ly, yaw, v0, t_react, m_vis, k_los, t_los, r_los,
+                            tab_dstop, tab_v)
         for i in range(N1):
             if vis_env:
                 reach_v = cum[kv] - BOX_FRONT - m_vis - cum[i] - v0 * t_react
                 e = _interp1(max(reach_v, 0.0) + ds_, tab_dstop, tab_v)
                 if reach_v <= 0.0:
                     e = min(e, v_vis_safe)
+                if los_env:
+                    e_hi = _interp1(max(reach_v, 0.0) + ds_hi, tab_dstop, tab_v)
+                    if reach_v <= 0.0:
+                        e_hi = min(e_hi, v_vis_hi)
+                    e = min(e_hi, max(e, elos[i]))
                 if blk:
                     reach_b = sb - cum[i] - v0 * t_react
                     eb = _interp1(max(reach_b, 0.0), tab_dstop, tab_v)

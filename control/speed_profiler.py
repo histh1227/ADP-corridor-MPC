@@ -23,6 +23,10 @@ class SpeedProfiler:
         self.m_blk = float(p['m_blk'])
         self.t_react = float(p['t_react'])
         self.v_vis_safe = float(p['v_vis_safe'])
+        self.v_vis_hi = float(p['v_vis_hi'])
+        self.k_los = float(p['k_los'])
+        self.t_los = float(p['t_los'])
+        self.r_los = float(p['r_los'])
         self.v_hz = float(p['v_hz'])
         self.m_hz = float(p['m_hz'])
         self.t_lag = float(p['t_lag'])
@@ -48,7 +52,7 @@ class SpeedProfiler:
             _speed_k(np.arange(self.n + 1) * self.ds, z1, z1, z1, z1, 1.0, np.ones(1080), 0.0, 0.0, 0.0, sblk,
                      track.fx, track.fy, track.fnx, track.fny, track.fpsi, track.fvx, float(track.L), float(track.fds),
                      0.2, 8.0, 7.0, 1.0, 6.0, 0.1, 0.5, 0.1, 0.1, 0.04, 2.5, estimator.tab_plan, estimator.tab_emerg,
-                     estimator.tab_dstop, estimator.tab_v)
+                     estimator.tab_dstop, estimator.tab_v, self.v_vis_hi, self.k_los, self.t_los, self.r_los)
 
     def build_front_tables(self, track, estimator):
         self.front_flag = None
@@ -91,6 +95,7 @@ class SpeedProfiler:
             float(self.v_end_scale), float(self.a_acc), float(self.vis_tol), float(self.vis_start),
             float(self.m_vis), float(self.m_blk), float(self.t_react), float(self.v_vis_safe),
             estimator.tab_plan, estimator.tab_emerg, estimator.tab_dstop, estimator.tab_v,
+            float(self.v_vis_hi), float(self.k_los), float(self.t_los), float(self.r_los),
         )
         self.vlim0 = float(v0_lim)
         s_vis = float(st[kv]) if kv >= 0 else None

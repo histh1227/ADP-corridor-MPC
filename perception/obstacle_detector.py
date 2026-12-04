@@ -176,13 +176,39 @@ class ObstacleDetector:
         ox, oy = self._near_obstacles(P, self.creep_m_obs + 0.1)
         if ox.size:
             nf = len(FRONT_PTS)
+            P3 = P.reshape(nf, n, 2)
             d = np.sqrt((ox[:, None] - P[None, :, 0]) ** 2 + (oy[:, None] - P[None, :, 1]) ** 2).reshape(ox.size, nf, n)
             lab = _cluster_k(ox, oy, self.link)
             for k in np.unique(lab):
-                clr = d[lab == k].min(0)
+                idx = np.flatnonzero(lab == k)
+                dk = d[idx]
+                clr = dk.min(0)                                  # (기준점, 샘플)
+                # 점 집합까지의 거리는 부호가 없어 표면을 지나 안쪽으로 들어가도 '멀어짐'으로 보일 수 있다.
+                # 지금 여유 안에 있는 기준점은 현재 최근접 점 부근의 표면 법선 방향으로 다가간 만큼도 여유에서 뺀다.
+                j = dk[:, :, 0].argmin(0)
+                c0 = clr[:, 0]
+                for f in np.flatnonzero(c0 < m_obs):
+                    u = self._normal(ox[idx], oy[idx], int(j[f]), P3[f, 0])
+                    clr[f] = np.minimum(clr[f], c0[f] + (P3[f] - P3[f, 0]) @ u)
                 if not self._sweep_ok(clr.min(0), m_obs):
                     return False
         return True
+
+    @staticmethod
+    def _normal(ox: np.ndarray, oy: np.ndarray, j: int, p: np.ndarray, r: float = 0.04) -> np.ndarray:
+        """점 p에서 본 장애물 표면의 바깥 법선(단위 벡터). 최근접 점 j 주변 r 이내 점들의 주성분 직선에 수직
+        (스캔 잡음에 강함), 점이 적거나 모서리처럼 방향이 뚜렷하지 않으면 최근접 점에서 p로의 방향."""
+        q = np.flatnonzero((ox - ox[j]) ** 2 + (oy - oy[j]) ** 2 < r * r)
+        v = np.array([p[0] - ox[j], p[1] - oy[j]])
+        if q.size >= 3:
+            X = np.stack([ox[q], oy[q]], 1)
+            m = X.mean(0)
+            w, V = np.linalg.eigh(np.cov((X - m).T))
+            if w[0] < 0.3 * w[1]:
+                nrm = V[:, 0]
+                s = (p - m) @ nrm
+                return nrm if s >= 0.0 else -nrm
+        return v / max(float(np.hypot(*v)), 1e-6)
 
     def _walls_ok(self, P: np.ndarray, cw: np.ndarray, n: int, margin: float) -> bool:
         """벽 여유 판정. 기준점별 최근접 벽 점(EDT 기울기 방향)을 같은 벽끼리 묶어, 벽마다 _sweep_ok로 판정한다.

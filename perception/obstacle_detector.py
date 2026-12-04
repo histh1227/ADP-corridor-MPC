@@ -50,6 +50,7 @@ class ObstacleDetector:
     def reset(self):
         self.mem_clear()
         self.blind_until = -1.0
+        self.view = None
 
     def mem_clear(self):
         self.active = np.zeros(0, dtype=np.int64)
@@ -81,6 +82,8 @@ class ObstacleDetector:
         """지도 거리변환(EDT) 기반 장애물 셀 추출 및 자유 공간 Ray Carving."""
         tr = self.track
         cy, sy = math.cos(yaw), math.sin(yaw)
+        # 현재 스캔과 LiDAR 자세 (plan_clear의 근거리 실측 여유 계산용)
+        self.view = (np.asarray(scan, dtype=np.float64), float(lx), float(ly), float(yaw)) if t >= self.blind_until else None
         if t >= self.blind_until:
             cells = _hits_k(scan, float(lx), float(ly), cy, sy, self.ca, self.sa, float(self.r_max),
                             tr.ox, tr.oy, tr.res, tr.W, tr.H, tr.edt, float(self.obs_edt), tr.mres, tr.MW)
@@ -166,12 +169,55 @@ class ObstacleDetector:
         P = np.concatenate(pts)
         if float(np.min(self.track.clearance(P[:, 0], P[:, 1]))) < self.creep_m_wall:
             return False
+        # 장애물 점: 시야 밖 기억 셀의 중심 + 시야 안 실측 반사점
+        ox, oy = self._near_obstacles(P, self.creep_m_obs + 0.1)
+        if ox.size:
+            d2 = (ox[:, None] - P[None, :, 0]) ** 2 + (oy[:, None] - P[None, :, 1]) ** 2
+            if float(np.min(d2)) < self.creep_m_obs ** 2:
+                return False
+        return True
+
+    def _near_obstacles(self, P: np.ndarray, r_win: float):
+        """P 근처 장애물 점 (x, y): 현재 스캔 시야 안은 실측 반사점, 시야 밖/가려진 곳은 기억 셀 중심.
+        0.4 m 이내 셀은 carve되지 않고 셀 중심은 반사점에서 최대 반 셀 떨어져 있으므로, 보이는 곳은 스캔으로 판단한다."""
+        e = np.zeros(0)
         if self.active.size:
             dx = self.act_x[:, None] - P[None, :, 0]
             dy = self.act_y[:, None] - P[None, :, 1]
-            if float(np.min(dx * dx + dy * dy)) < self.creep_m_obs ** 2:
-                return False
-        return True
+            near = np.min(dx * dx + dy * dy, axis=1) < r_win * r_win
+            mx, my = self.act_x[near].astype(np.float64), self.act_y[near].astype(np.float64)
+        else:
+            mx = my = e
+        if self.view is None:
+            return mx, my
+        scan, lx, ly, yaw = self.view
+        tol = self.track.mres
+        if mx.size:
+            rng = np.hypot(mx - lx, my - ly)
+            b = np.rint((wrap_angle(np.arctan2(my - ly, mx - lx) - yaw) - ANG_MIN) / ANG_INC).astype(np.int64)
+            inv = (b >= 1) & (b <= scan.size - 2)
+            bc = np.clip(b, 1, scan.size - 2)
+            r3 = np.minimum(np.minimum(scan[bc - 1], scan[bc]), scan[bc + 1])
+            seen = inv & np.isfinite(r3) & (r3 >= rng - tol)
+            mx, my = mx[~seen], my[~seen]
+        # 시야 안: 현재 스캔의 비지도(장애물) 반사점. 개별 빔의 거리 잡음은 최소 여유를 잡음 꼬리만큼 비관적으로
+        # 만들므로 이웃 5빔 중앙값 거리를 쓴다 (물체 가장자리는 최대 2빔 폭만 깎인다).
+        sc = np.where(np.isfinite(scan) & (scan > 0.0), scan, np.inf)
+        sc = np.median(np.lib.stride_tricks.sliding_window_view(np.pad(sc, 2, mode='edge'), 5), axis=1)
+        R = float(np.max(np.hypot(P[:, 0] - lx, P[:, 1] - ly))) + r_win
+        k = np.flatnonzero(sc < R)
+        hx = hy = e
+        if k.size:
+            a = yaw + ANG_MIN + ANG_INC * k
+            hx, hy = lx + sc[k] * np.cos(a), ly + sc[k] * np.sin(a)
+            dx = hx[:, None] - P[None, :, 0]
+            dy = hy[:, None] - P[None, :, 1]
+            q = np.min(dx * dx + dy * dy, axis=1) < r_win * r_win
+            hx, hy = hx[q], hy[q]
+            if hx.size:
+                o = self.track.clearance(hx, hy) > self.obs_edt
+                hx, hy = hx[o], hy[o]
+        return np.concatenate([mx, hx]), np.concatenate([my, hy])
 
     def fwd_clear(self, x: float, y: float, yaw: float, dl: float, dist: float) -> bool:
         for i in (1, 2, 3):

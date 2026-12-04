@@ -70,15 +70,30 @@ def _dp_core(cost0, node_cost, blocked, kv, cst, cv_cost, sl_cost, dlo, dhi, w_g
 
 
 @njit(cache=True)
-def _passes(vlim, dpl, tab_plan):
+def _abrk(tab_plan, v, ay, brk):
+    """Planned braking limit at speed v and lateral acceleration ay.  brk = (a_g, k_ay, ay0, v0): with a_g > 0 the
+    closed-loop braking envelope a_g - k_ay max(0, ay - ay0) max(0, v - v0) (never below the steering-margin
+    table tab_plan(v), never above A_MAX); a_g <= 0 keeps the table alone."""
+    ab = tab_plan[min(int(max(v, 0.0) * 20.0), tab_plan.shape[0] - 1)]
+    if brk[0] > 0.0:
+        e = brk[0] - brk[1] * max(ay - brk[2], 0.0) * max(v - brk[3], 0.0)
+        if e > A_MAX:
+            e = A_MAX
+        if e > ab:
+            ab = e
+    return ab
+
+
+@njit(cache=True)
+def _passes(vlim, dpl, tab_plan, ka, brk):
     N1 = vlim.shape[0]
     v = vlim.copy()
-    nt = tab_plan.shape[0]
     for i in range(N1 - 2, -1, -1):
         vn = v[i + 1]
-        ab = tab_plan[min(int(vn * 20.0), nt - 1)]
+        k = max(ka[i], ka[i + 1])
+        ab = _abrk(tab_plan, vn, vn * vn * k, brk)
         g1 = math.sqrt(vn * vn + 2.0 * ab * dpl[i])
-        ab = tab_plan[min(int(g1 * 20.0), nt - 1)]
+        ab = _abrk(tab_plan, g1, g1 * g1 * k, brk)
         g1 = math.sqrt(vn * vn + 2.0 * ab * dpl[i])
         if g1 < v[i]:
             v[i] = g1
@@ -1216,7 +1231,7 @@ def _los_env(xs, ys, hd, cum, hid, scan, lx, ly, yaw, v0, t_react, m_vis, k_los,
 @njit(cache=True)
 def _speed_k(st, d, mu, beta, kr, v0, scan, lx, ly, yaw, s_block, fx, fy, fnx, fny, fpsi, fvx, L, fds, ds, v_max,
              a_lat, v_end_scale, a_acc, vis_tol, vis_start, m_vis, m_blk, t_react, v_vis_safe, tab_plan, tab_emerg,
-             tab_dstop, tab_v, v_vis_hi, k_los, t_los, r_los, w_los):
+             tab_dstop, tab_v, v_vis_hi, k_los, t_los, r_los, w_los, brk):
     N1 = st.shape[0]
     N = N1 - 1
     nf = fx.shape[0]
@@ -1263,7 +1278,7 @@ def _speed_k(st, d, mu, beta, kr, v0, scan, lx, ly, yaw, s_block, fx, fy, fnx, f
     vx_end = fvx[i0] * (1 - f) + fvx[(i0 + 1) % nf] * f
     v_end = min(v_max, vx_end * math.sqrt(a_lat / 12.0) * v_end_scale)
     vlim[N] = min(vlim[N], v_end)
-    v = _passes(vlim, dpl, tab_plan)
+    v = _passes(vlim, dpl, tab_plan, ka, brk)
     kv = -1
     los = v_vis_hi > v_vis_safe
     hid = np.zeros(N1, dtype=np.bool_)

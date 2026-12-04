@@ -31,6 +31,10 @@ class OnlineModelEstimator:
         self.c_plan = float(p['c_plan'])
         self.c_emerg = float(p['c_emerg'])
         self.t_react = float(p['t_react'])
+        # 비상/정지 제동 한계 (직선 정지 기준, 0 이면 테이블만): tab_emerg = max(테이블, brk_em),
+        # 정지거리에는 brk_jon 저크로 감속을 올리는 동안의 거리 v brk_em / (2 brk_jon) 를 더한다
+        self.brk_em = float(p['brk_em'])
+        self.brk_jon = float(p['brk_jon'])
         # 슬립각 관측 이득
         self.k_obs = float(p['k_obs'])
         # 명령 지연 추정 (t_lat 초기값, 후보 범위, 망각 시간, 전환 히스테리시스).
@@ -122,8 +126,12 @@ class OnlineModelEstimator:
             ok = fac >= cw * WB
             amin = np.where(ok.any(1), ag[np.argmax(ok, axis=1)], 0.0)
             out.append(np.maximum(np.minimum(self.a_dec, -amin), 1.0))
+        if self.brk_em > 0.0:
+            out[1] = np.maximum(out[1], min(self.brk_em, A_MAX))
         integ = self.tab_v / out[1]
         out.append(np.concatenate([[0.0], np.cumsum(0.5 * (integ[1:] + integ[:-1]) * np.diff(self.tab_v))]))
+        if self.brk_em > 0.0 and self.brk_jon > 0.0:
+            out[2] = out[2] + self.tab_v * out[1] / (2.0 * self.brk_jon)
         return out
 
     def set_tables(self, c):

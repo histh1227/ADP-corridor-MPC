@@ -39,13 +39,16 @@ class SpeedProfiler:
         self.slow_pre = float(p['slow_pre'])
         self.slow_len = float(p['slow_len'])
         self.m_slow = float(p['m_slow'])
+        # 계획 제동 한계: 폐루프 제동 포락선 brk_a - brk_kay max(0, a_y - brk_ay0) max(0, v - brk_v0) 와
+        # 조향 여유 테이블 tab_plan(v) 중 큰 값 (brk_a <= 0 이면 테이블만 사용)
+        self.brk = np.array([float(p['brk_a']), float(p['brk_kay']), float(p['brk_ay0']), float(p['brk_v0'])])
 
         self.vlim0 = 0.0
         self.sp_cum = None
         self.build_front_tables(track, estimator)
 
         # Numba 커널 워밍업
-        _passes(np.ones(3), np.ones(2), estimator.tab_plan)
+        _passes(np.ones(3), np.ones(2), estimator.tab_plan, np.ones(3), self.brk)
         _fwd(np.ones(3), np.ones(2), 1.0, 1.0, estimator.tab_plan)
         _cmd_sim(np.ones(3), np.arange(3.0), np.ones(2), 1.0, 0.0, 1.0, 1.0, estimator.tab_emerg, 0.02)
         z1 = np.zeros(self.n + 1)
@@ -54,7 +57,7 @@ class SpeedProfiler:
                      track.fx, track.fy, track.fnx, track.fny, track.fpsi, track.fvx, float(track.L), float(track.fds),
                      0.2, 8.0, 7.0, 1.0, 6.0, 0.1, 0.5, 0.1, 0.1, 0.04, 2.5, estimator.tab_plan, estimator.tab_emerg,
                      estimator.tab_dstop, estimator.tab_v, self.v_vis_hi, self.k_los, self.t_los, self.r_los,
-                     self.w_los)
+                     self.w_los, self.brk)
 
     def build_front_tables(self, track, estimator):
         self.front_flag = None
@@ -98,6 +101,7 @@ class SpeedProfiler:
             float(self.m_vis), float(self.m_blk), float(self.t_react), float(self.v_vis_safe),
             estimator.tab_plan, estimator.tab_emerg, estimator.tab_dstop, estimator.tab_v,
             float(self.v_vis_hi), float(self.k_los), float(self.t_los), float(self.r_los), float(self.w_los),
+            self.brk,
         )
         self.vlim0 = float(v0_lim)
         s_vis = float(st[kv]) if kv >= 0 else None

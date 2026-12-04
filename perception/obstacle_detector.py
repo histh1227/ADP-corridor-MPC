@@ -134,7 +134,7 @@ class ObstacleDetector:
             co = math.sqrt(float(np.min(dx * dx + dy * dy)))
         return cw, co
 
-    def plan_clear(self, plan: dict, dist: float, shift: float) -> bool:
+    def plan_clear(self, plan: dict, dist: float, shift: float, m_obs: float = None) -> bool:
         st, Xs, cum = plan['st'], plan['Xs'], plan['cum']
         if cum.size == 0 or st.size == 0 or Xs.shape[0] == 0:
             return False
@@ -172,7 +172,7 @@ class ObstacleDetector:
         if not self._walls_ok(P, cw, n, self.creep_m_wall):
             return False
         # 장애물 점(시야 밖 기억 셀의 중심 + 시야 안 실측 반사점)을 같은 물체끼리 묶어 물체별로 판정
-        m_obs = self.creep_m_obs
+        m_obs = self.creep_m_obs if m_obs is None else m_obs
         ox, oy = self._near_obstacles(P, self.creep_m_obs + 0.1)
         if ox.size:
             nf = len(FRONT_PTS)

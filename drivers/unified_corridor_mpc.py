@@ -465,7 +465,10 @@ class UnifiedCorridorMPC:
             # 장애물 여유 중 계획 대비 추종 오차 몫은 속도에 비례: 정지 상태에서는 측정 오차 몫(벽 여유)만 남고
             # creep_v 이상에서 creep_m_obs. (고정 여유는 정지 자세에서 결과가 바뀌지 않아 영구 정지를 만든다)
             m_obs = self.creep_m_wall + (self.creep_m_obs - self.creep_m_wall) * min(1.0, vv / max(self.creep_v, 1e-3))
-            veto = not self.detector.plan_clear(plan, max(self.creep_chk, self.prox_t * vv), shift_s, m_obs)
+            # 여유 안 자세에 대한 완화(더 가까워지지만 않으면 허용)는 정지 잠김을 풀기 위한 것: creep_v 이상이면
+            # 감속으로 대응할 수 있으므로 완화하지 않는다.
+            veto = not self.detector.plan_clear(plan, max(self.creep_chk, self.prox_t * vv), shift_s, m_obs,
+                                                vv < self.creep_v)
         if (self.creep_chk > 0.0 and self.creep_slack >= 0.0 and self._creep_blocked and speed > 0.0
                 and vv < 1.5 and not veto):
             veto = not self.detector.fwd_clear(x, y, yaw, steer, max(self.creep_chk, 0.3 * vv))

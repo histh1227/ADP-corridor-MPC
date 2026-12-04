@@ -134,7 +134,7 @@ class ObstacleDetector:
             co = math.sqrt(float(np.min(dx * dx + dy * dy)))
         return cw, co
 
-    def plan_clear(self, plan: dict, dist: float, shift: float, m_obs: float = None) -> bool:
+    def plan_clear(self, plan: dict, dist: float, shift: float, m_obs: float = None, relax: bool = True) -> bool:
         st, Xs, cum = plan['st'], plan['Xs'], plan['cum']
         if cum.size == 0 or st.size == 0 or Xs.shape[0] == 0:
             return False
@@ -169,7 +169,7 @@ class ObstacleDetector:
         P = np.concatenate(pts)
         n = c_eval.size
         cw = self.track.clearance(P[:, 0], P[:, 1])
-        if not self._walls_ok(P, cw, n, self.creep_m_wall):
+        if not self._walls_ok(P, cw, n, self.creep_m_wall, relax):
             return False
         # 장애물 점(시야 밖 기억 셀의 중심 + 시야 안 실측 반사점)을 같은 물체끼리 묶어 물체별로 판정
         m_obs = self.creep_m_obs if m_obs is None else m_obs
@@ -190,7 +190,7 @@ class ObstacleDetector:
                 for f in np.flatnonzero(c0 < m_obs):
                     u = self._normal(ox[idx], oy[idx], int(j[f]), P3[f, 0])
                     clr[f] = np.minimum(clr[f], c0[f] + (P3[f] - P3[f, 0]) @ u)
-                if not self._sweep_ok(clr.min(0), m_obs):
+                if not self._sweep_ok(clr.min(0), m_obs, relax):
                     return False
         return True
 
@@ -210,10 +210,12 @@ class ObstacleDetector:
                 return nrm if s >= 0.0 else -nrm
         return v / max(float(np.hypot(*v)), 1e-6)
 
-    def _walls_ok(self, P: np.ndarray, cw: np.ndarray, n: int, margin: float) -> bool:
+    def _walls_ok(self, P: np.ndarray, cw: np.ndarray, n: int, margin: float, relax: bool = True) -> bool:
         """벽 여유 판정. 기준점별 최근접 벽 점(EDT 기울기 방향)을 같은 벽끼리 묶어, 벽마다 _sweep_ok로 판정한다.
         (한 벽에 이미 붙어 있다고 다른 벽에 대한 검사가 완화되지 않도록)"""
         cw2 = cw.reshape(len(FRONT_PTS), n)
+        if not relax:
+            return float(cw2.min()) >= margin
         if n < 2 or float(cw2[:, 1:].min()) >= margin:
             return True
         q = np.flatnonzero(cw < margin)
@@ -228,16 +230,19 @@ class ObstacleDetector:
             m = lab == k
             clr = np.full(n, np.inf)
             np.minimum.at(clr, smp[m], c[m])
-            if not self._sweep_ok(clr, margin):
+            if not self._sweep_ok(clr, margin, relax):
                 return False
         return True
 
     @staticmethod
-    def _sweep_ok(clr, margin: float, tol: float = 0.002, floor: float = 0.005) -> bool:
+    def _sweep_ok(clr, margin: float, relax: bool = True, tol: float = 0.002, floor: float = 0.005) -> bool:
         """clr: 한 물체(벽)에 대한 계획 경로상 차체 최소 여유 (clr[0] = 현재 자세).
         경로가 차체를 여유 margin 안으로, 그리고 지금보다 가까이 데려갈 때만 막는다.
         이미 margin 안에 있는 자세는 정지로 회복되지 않으므로 그것만으로는 막지 않되,
-        여유 floor 아래로는 가까워지는 움직임을 허용하지 않는다 (floor 안에서는 더 가까워지지 않을 것)."""
+        여유 floor 아래로는 가까워지는 움직임을 허용하지 않는다 (floor 안에서는 더 가까워지지 않을 것).
+        relax=False: 완화 없이 현재 자세를 포함한 모든 샘플이 margin 밖이어야 한다."""
+        if not relax:
+            return not bool(np.any(clr < margin))
         c0 = float(clr[0])
         lim = min(margin, max(c0 - tol, min(floor, c0)))
         return not bool(np.any(clr[1:] < lim))

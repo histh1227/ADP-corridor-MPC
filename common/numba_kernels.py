@@ -1125,11 +1125,27 @@ def _seg_clear(ox, oy, tx, ty, px, py, m, r):
 
 
 @njit(cache=True)
-def _los_env(xs, ys, hd, cum, hid, scan, lx, ly, yaw, v0, t_react, m_vis, k_los, t_los, r_los, tab_dstop, tab_v):
+def _sees(i, j, xs, ys, hd, px, py, m, r_los, w_los):
+    """LiDAR at plan station i sees the face of a box centred on plan station j (centre or one of its face corners)."""
+    ox = xs[i] + LIDAR_X * math.cos(hd[i])
+    oy = ys[i] + LIDAR_X * math.sin(hd[i])
+    if _seg_clear(ox, oy, xs[j], ys[j], px, py, m, r_los):
+        return True
+    if w_los <= 0.0:
+        return False
+    nx = -math.sin(hd[j]) * w_los
+    ny = math.cos(hd[j]) * w_los
+    return (_seg_clear(ox, oy, xs[j] + nx, ys[j] + ny, px, py, m, r_los)
+            or _seg_clear(ox, oy, xs[j] - nx, ys[j] - ny, px, py, m, r_los))
+
+
+@njit(cache=True)
+def _los_env(xs, ys, hd, cum, hid, scan, lx, ly, yaw, v0, t_react, m_vis, k_los, t_los, r_los, w_los, tab_dstop,
+             tab_v):
     """Sight envelope from the predicted gap at first sight.
 
-    For every plan station j hidden in the current scan, a box face at j becomes visible once the ray from the LiDAR
-    at a later plan station i clears all current scan returns (the walls that hide it now).  The gap left at that
+    For every plan station j hidden in the current scan, a box face at j (half width w_los) becomes visible once a
+    ray from the LiDAR at a later plan station i clears all current scan returns (the walls that hide it now).  The gap left at that
     moment, G = cum[j] - cum[i] - BOX_FRONT - m_vis, allows the speed k_los * v_stop(G) at station i, where
     v_stop(G) solves v t_los + dstop(v) = G.  Returns the braking envelope that meets all these (station, speed)
     targets (inf where unconstrained)."""
@@ -1175,13 +1191,11 @@ def _los_env(xs, ys, hd, cum, hid, scan, lx, ly, yaw, v0, t_react, m_vis, k_los,
         # first station from which j is in sight (bisection: the view of j opens once as the car approaches)
         ist = j
         hi = j - 1
-        if hi >= 1 and _seg_clear(xs[hi] + LIDAR_X * math.cos(hd[hi]), ys[hi] + LIDAR_X * math.sin(hd[hi]),
-                                  xs[j], ys[j], px, py, m, r_los):
+        if hi >= 1 and _sees(hi, j, xs, ys, hd, px, py, m, r_los, w_los):
             lo = 0
             while hi - lo > 1:
                 mid = (lo + hi) >> 1
-                if _seg_clear(xs[mid] + LIDAR_X * math.cos(hd[mid]), ys[mid] + LIDAR_X * math.sin(hd[mid]),
-                              xs[j], ys[j], px, py, m, r_los):
+                if _sees(mid, j, xs, ys, hd, px, py, m, r_los, w_los):
                     hi = mid
                 else:
                     lo = mid
@@ -1202,7 +1216,7 @@ def _los_env(xs, ys, hd, cum, hid, scan, lx, ly, yaw, v0, t_react, m_vis, k_los,
 @njit(cache=True)
 def _speed_k(st, d, mu, beta, kr, v0, scan, lx, ly, yaw, s_block, fx, fy, fnx, fny, fpsi, fvx, L, fds, ds, v_max,
              a_lat, v_end_scale, a_acc, vis_tol, vis_start, m_vis, m_blk, t_react, v_vis_safe, tab_plan, tab_emerg,
-             tab_dstop, tab_v, v_vis_hi, k_los, t_los, r_los):
+             tab_dstop, tab_v, v_vis_hi, k_los, t_los, r_los, w_los):
     N1 = st.shape[0]
     N = N1 - 1
     nf = fx.shape[0]
@@ -1295,7 +1309,7 @@ def _speed_k(st, d, mu, beta, kr, v0, scan, lx, ly, yaw, s_block, fx, fy, fnx, f
         if los_env:
             ds_hi = _interp1(v_vis_hi, tab_v, tab_dstop)
             elos = _los_env(xs, ys, hd, cum, hid, scan, lx, ly, yaw, v0, t_react, m_vis, k_los, t_los, r_los,
-                            tab_dstop, tab_v)
+                            w_los, tab_dstop, tab_v)
         for i in range(N1):
             if vis_env:
                 reach_v = cum[kv] - BOX_FRONT - m_vis - cum[i] - v0 * t_react

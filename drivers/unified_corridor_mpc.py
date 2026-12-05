@@ -3,7 +3,7 @@ import sys
 import numpy as np
 
 from common.numba_kernels import _abrk, _cmd_sim, _plan_prep_k
-from common.vehicle_params import BOX_HW, K_US0, KP_ACC, KP_BRK, LIDAR_X, STEER_MAX, WB, wrap_angle
+from common.vehicle_params import A_MAX, BOX_HW, K_US0, KP_ACC, KP_BRK, LIDAR_X, STEER_MAX, WB, wrap_angle
 from control.model_estimator import OnlineModelEstimator
 from control.spatial_mpc import SpatialLTVMPC
 from control.speed_profiler import SpeedProfiler
@@ -29,8 +29,9 @@ class UnifiedCorridorMPC:
             v_max=8.5, a_lat=7.5, a_lat_hard=7.5, a_acc=6.0, a_dec=9.0, c_plan=0.6, c_emerg=0.3,
             acc_corner_min=1.0,
             # 제동 포락선 (0 이면 기존 테이블): 계획 brk_a/brk_kay/brk_ay0/brk_v0, 비상 brk_em/brk_jon,
-            # 비상 제동의 횡가속도 상한(brk_em_ay), 저크 규칙(em_ay, j_ay_hi, j_steer_hi, j_hi)
+            # 비상 제동의 횡가속도 상한(brk_em_ay), 비상 제동 명령 배율(em_gain), 저크 규칙(em_ay, j_ay_hi, j_steer_hi, j_hi)
             brk_a=0.0, brk_kay=0.1, brk_ay0=8.0, brk_v0=6.0, brk_em=0.0, brk_jon=120.0, brk_em_ay=False, brk_look=0.0,
+            em_gain=1.0,
             em_ay=0.0, j_ay_hi=0.0, j_steer_hi=0.85, j_hi=60.0,
             m_vis=0.15, m_blk=0.30, jerk=60.0, v_min_plan=0.8, vis_tol=0.12, vis_start=0.6,
             t_react=0.04, v_end_scale=1.0, v_vis_safe=2.0,
@@ -443,7 +444,8 @@ class UnifiedCorridorMPC:
             emergency = False
 
         if emergency:
-            a_des = -a_em
+            # 비상 제동은 실제 감속이 명령보다 작게 나오므로 명령을 em_gain 배로 낸다 (A_MAX 이하)
+            a_des = -min(a_em * self.em_gain, A_MAX)
         else:
             a_des = (v_tgt * v_tgt - pv * pv) / (2 * s_ahead)
             if a_des > 0:

@@ -5,6 +5,7 @@
   "a_acc": 7.5,
   "jerk": 120.0,
   "v_max": 11.0,
+  "raceline_file": "maps/berlin/raceline_w08.json",
   "c_plan": 0.45,
   "brk_a": 5.4,
   "brk_kay": 0.1,

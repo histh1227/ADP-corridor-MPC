@@ -54,7 +54,7 @@ class UnifiedCorridorMPC:
             # 시야/좁은구간 속도 제한
             v_hz=-1.0, m_hz=0.15, t_lag=0.0, w_front=0.0, hz_look=2.5, front_ramp=3.0, em_frac=1.0,
             # 제어 (Spatial LTV-MPC)
-            q_d=2.0, q_mu=0.05, q_a=0.02, r_w=0.02, rho1=200.0, rho2=2000.0, rhoa1=50.0, rhoa2=50.0,
+            q_d=2.0, q_mu=0.05, q_a=0.02, lam_c=1.0, r_w=0.02, rho1=200.0, rho2=2000.0, rhoa1=50.0, rhoa2=50.0,
             slack_brake=0.03, lpts=(0.0, 0.22, 0.435), slack_near=20.0, slack_len=1.5, slack_reach=2.0,
             slack_bad=0.15, hp_iter=30, split=True, hp_tol=(1e-4, 1e-5, 1e-5, 1e-5), hp_mode=1,
             reuse_prof=True, ref_dp=True, resolve_da=2.0, resolve_n=10,

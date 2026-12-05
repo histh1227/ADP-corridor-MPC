@@ -3,7 +3,7 @@ import sys
 import numpy as np
 
 from common.numba_kernels import _abrk, _acc_steer, _cmd_sim, _plan_prep_k
-from common.vehicle_params import A_MAX, BOX_HW, K_US0, KP_ACC, KP_BRK, LIDAR_X, STEER_MAX, WB, wrap_angle
+from common.vehicle_params import A_MAX, BOX_HW, K_US0, KP_ACC, KP_BRK, LIDAR_X, STEER_MAX, WB, k_us, wrap_angle
 from control.model_estimator import OnlineModelEstimator
 from control.spatial_mpc import SpatialLTVMPC
 from control.speed_profiler import SpeedProfiler
@@ -28,6 +28,10 @@ class UnifiedCorridorMPC:
             # 속도 및 종방향
             v_max=8.5, a_lat=7.5, a_lat_hard=7.5, a_acc=6.0, a_dec=9.0, c_plan=0.6, c_emerg=0.3,
             acc_corner_min=1.0, c_acc=0.0, acc_floor=2.0,
+            # 조향 이득 보정: 명령 가속(>= 0)이 MPC 가 가정한 가속보다 작으면 (하중이 앞바퀴로 돌아와 언더스티어 감소)
+            # 같은 조향의 요 응답이 커지므로 조향을 그 비율로 줄인다 (steer_ff 비율, 최소 배율 ff_min,
+            # 속도 ff_v0 -> ff_v1 사이에서 0 -> steer_ff 로 증가)
+            steer_ff=0.0, ff_min=0.3, ff_v0=5.0, ff_v1=7.0,
             # 제동 포락선 (0 이면 기존 테이블): 계획 brk_a/brk_kay/brk_ay0/brk_v0, 비상 brk_em/brk_jon,
             # 비상 제동의 횡가속도 상한(brk_em_ay), 비상 제동 명령 배율(em_gain), 저크 규칙(em_ay, j_ay_hi, j_steer_hi, j_hi)
             brk_a=0.0, brk_kay=0.1, brk_ay0=8.0, brk_v0=6.0, brk_em=0.0, brk_jon=120.0, brk_em_ay=False, brk_look=0.0,
@@ -486,6 +490,17 @@ class UnifiedCorridorMPC:
 
         tcum = np.concatenate([[0.0], np.cumsum(dts)])
         steer = float(np.interp(est.t_period + shift_t, tcum, Xs[:, 4]))
+        if self.steer_ff > 0.0 and vv > self.ff_v0 and plan['acc'] is not None:
+            # 계획 가속 a_pl 을 잃었을 때의 정상상태 요 이득 비 (WB + k_us(a) v^2) / (WB + k_us(a_pl) v^2), 가속만 (a >= 0)
+            a_pl = max(float(np.interp(est.t_period + shift_t, tcum[:-1], plan['acc'])), 0.0)
+            a_c = max(self.a_cmd, 0.0)
+            if a_c < a_pl:
+                v2 = vv * vv
+                den = WB + float(k_us(a_pl, est.c_tyre)) * v2
+                num = WB + float(k_us(a_c, est.c_tyre)) * v2
+                g = max(num / den, self.ff_min)
+                w = self.steer_ff * min(1.0, (vv - self.ff_v0) / max(self.ff_v1 - self.ff_v0, 1e-3))
+                steer *= 1.0 - w * (1.0 - g)
         steer = min(max(steer, -STEER_MAX), STEER_MAX)
         self.steer_prev = steer
 

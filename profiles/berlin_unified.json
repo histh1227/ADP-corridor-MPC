@@ -4,6 +4,7 @@
   "lat_alat": [0.06, 0.07, 13.714],
   "a_acc": 7.5,
   "c_acc": 0.85,
+  "steer_ff": 1.0,
   "jerk": 120.0,
   "v_max": 11.0,
   "raceline_file": "maps/berlin/raceline_w08.json",

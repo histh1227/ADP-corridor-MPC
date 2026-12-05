@@ -7,7 +7,8 @@
 - 예측 속도 프로파일을 따라 single-track 모델을 선형화하고, 각 구간을 행렬 지수로 정확히 이산화한다
 - 제약: 차체 앞뒤 여러 점(lpts)이 DP 통로 안에 있을 것, 횡가속도 |v*r| <= a_lat_hard (둘 다 소프트 슬랙),
   |delta| <= STEER_MAX, |u| <= STEER_RATE
-- 비용: DP 경로 추종(q_d), 헤딩오차(q_mu), 레이싱라인 곡률 대비 요레이트 오차(q_a * v^2), 조향 속도(r_w)
+- 비용: DP 경로 추종(q_d), 헤딩오차(q_mu), 레이싱라인 곡률 대비 속도 방향 변화율 오차(q_a * v^2), 조향 속도(r_w)
+  (lam_c = 1: r + beta_dot = v * 주행 경로 곡률을 v * 레이싱라인 곡률에 맞춘다. lam_c = 0: 요레이트 r 만)
 QP 는 casadi 패키지에 들어 있는 libhpipm.so 를 ctypes 로 직접 호출해 푼다 (추가 설치 없음).
 """
 import math
@@ -207,6 +208,7 @@ class SpatialLTVMPC:
         self.q_d = float(p['q_d'])
         self.q_mu = float(p['q_mu'])
         self.q_a = float(p['q_a'])
+        self.lam_c = float(p.get('lam_c', 0.0))
         self.r_w = float(p['r_w'])
         self.rho1 = float(p['rho1'])
         self.rho2 = float(p['rho2'])
@@ -230,7 +232,7 @@ class SpatialLTVMPC:
                   track.wlo_c, track.whi_c, track.nf, track.fds, np.zeros((1, 4)), np.ones(1, dtype=np.int64), 0.1,
                   0.8, 0.1, 1.0, 1.0, 1.0, 1.0, estimator.tab_plan, hp.bA, hp.bB, hp.bb, hp.bQ, hp.bq, hp.bC, hp.blg,
                   hp.bug, hp.blbx, hp.bubx, np.zeros((self.n, len(self.lpts))), np.zeros((self.n, len(self.lpts))),
-                  np.zeros((self.n, len(self.lpts))), np.zeros(self.n), 1.0)
+                  np.zeros((self.n, len(self.lpts))), np.zeros(self.n), 1.0, 1.0)
         _hp_slack_k(np.zeros((self.n + 1, 5)), np.zeros((self.n, len(self.lpts))),
                     np.zeros((self.n, len(self.lpts))), np.zeros((self.n, len(self.lpts))))
 
@@ -287,7 +289,7 @@ class SpatialLTVMPC:
                   track.wlo_c, track.whi_c, track.nf, track.fds, bx, bsd, float(w_h), float(self.v_min_plan),
                   float(self.c_pref), float(self.q_d), float(self.q_mu), float(self.q_a), float(a_lat_hard),
                   tab_plan, hp.bA, hp.bB, hp.bb, hp.bQ, hp.bq, hp.bC, hp.blg, hp.bug, hp.blbx, hp.bubx,
-                  cmu, lgc, ugc, dt, float(c_tyre))
+                  cmu, lgc, ugc, dt, float(c_tyre), float(self.lam_c))
         status, _, Xs = hp.solve_all()
         if status not in (0, 1) or not np.all(np.isfinite(Xs)):
             return None

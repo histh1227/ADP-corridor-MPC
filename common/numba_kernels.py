@@ -304,9 +304,12 @@ def _corr1(s, wlo, whi, nf, fds, bx, bsd, w_h):
 @njit(cache=True)
 def _mpc_hp_k(st, X0, Xbar, kr, vpred, acc, dpl, dpath, lpts, wlo, whi, nf, fds, bx, bsd, w_h, v_min_plan, c_pref,
               q_d, q_mu, q_a, a_lat_hard, tab_plan, bA, bB, bb, bQ, bq, bC, blg, bug, blbx, bubx, cmu, lgc, ugc, dt,
-              c_ty):
+              c_ty, lam_c):
     N = dpl.shape[0]
     nl = lpts.shape[0]
+    ca11 = np.empty(N)
+    ca12 = np.empty(N)
+    cb1 = np.empty(N)
     vp = np.empty(N + 1)
     for k in range(N + 1):
         vp[k] = vpred[k] if vpred[k] > v_min_plan else v_min_plan
@@ -323,6 +326,9 @@ def _mpc_hp_k(st, X0, Xbar, kr, vpred, acc, dpl, dpath, lpts, wlo, whi, nf, fds,
         a21 = M_ * (cr * LR_ - cf * LF_) / (I_ * WB)
         a22 = -M_ * (LF_ * LF_ * cf + LR_ * LR_ * cr) / (vi * I_ * WB)
         b2 = M_ * LF_ * cf / (I_ * WB)
+        ca11[k] = a11
+        ca12[k] = a12
+        cb1[k] = b1
         dbar = Xbar[k, 0]
         chib = Xbar[k, 1] + Xbar[k, 2]
         cb = math.cos(chib)
@@ -395,13 +401,23 @@ def _mpc_hp_k(st, X0, Xbar, kr, vpred, acc, dpl, dpath, lpts, wlo, whi, nf, fds,
                 blbx[0, i] = X0[i]
                 bubx[0, i] = X0[i]
             continue
+        # 곡률 항: wa * (c.x - v * kr)^2, c.x = r + lam_c * beta_dot.  lam_c = 0 이면 요레이트,
+        # 1 이면 속도 방향의 변화율 r + beta_dot (= v * 실제 주행 경로 곡률) 을 레이싱라인 곡률에 맞춘다
+        kk = k if k < N else N - 1
+        c2 = lam_c * ca11[kk]
+        c3 = 1.0 + lam_c * ca12[kk]
+        c4 = lam_c * cb1[kk]
+        for i in range(2, 5):
+            ci = c2 if i == 2 else (c3 if i == 3 else c4)
+            bQ[k, i, 2] = 2 * wa * ci * c2
+            bQ[k, i, 3] = 2 * wa * ci * c3
+            bQ[k, i, 4] = 2 * wa * ci * c4
+            bq[k, i] = -2 * wa * vp[k] * kr[k] * ci
         bQ[k, 0, 0] = 2 * q_d
         bQ[k, 1, 1] = 2 * q_mu
-        bQ[k, 2, 2] = 2e-6
-        bQ[k, 3, 3] = 2 * wa
-        bQ[k, 4, 4] = 2e-6
+        bQ[k, 2, 2] += 2e-6
+        bQ[k, 4, 4] += 2e-6
         bq[k, 0] = -2 * q_d * dr
-        bq[k, 3] = -2 * wa * vp[k] * kr[k]
         mb = Xbar[k, 1]
         cmy = math.cos(mb)
         smy = math.sin(mb)

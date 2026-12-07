@@ -63,6 +63,7 @@ class UnifiedCorridorMPC:
             slack_brake=0.03, lpts=(0.0, 0.22, 0.435), slack_near=20.0, slack_len=1.5, slack_reach=2.0,
             slack_bad=0.15, hp_iter=30, split=True, hp_tol=(1e-4, 1e-5, 1e-5, 1e-5), hp_mode=1,
             reuse_prof=True, ref_dp=True, resolve_da=2.0, resolve_n=10,
+            sqp_iters=0, event_full=False,
             # 온라인 모델 추정 및 필터
             k_obs=0.5, t_lat=0.03, t_buf=0.02, creep_after=1.0, creep_v=0.6,
             lat_est=True, lat_min=0.0, lat_max=0.15, lat_tau=4.0, lat_gain=0.5, lat_cap=0.3,
@@ -268,6 +269,37 @@ class UnifiedCorridorMPC:
                     )
                     self.mpc.n_resolve += 1
 
+        if self.sqp_iters > 0 and out is not None and slack is not None:
+            for _ in range(int(self.sqp_iters)):
+                cum_s = self.speed_profiler.sp_cum
+                near_s = cum_s <= est.dstop(vv) + self.slack_reach
+                cur_near = float(np.max(slack[near_s])) if np.any(near_s) else 0.0
+                cur_max = float(np.max(slack))
+                if cur_near <= self.slack_brake and cur_max <= self.slack_bad:
+                    break
+                v_sqp, acc_sqp = _cmd_sim(
+                    vprof.astype(np.float64), cum_s, dpl.astype(np.float64), float(pv),
+                    float(self.a_cmd), float(self.a_acc), float(self.jerk), est.tab_emerg, float(est.t_period),
+                )
+                out_s = self.mpc.solve(st, X0, Xs, kr, v_sqp, acc_sqp, dpl, boxes, sides, w_h, dpath,
+                                       tr, est.tab_plan, est.c_tyre, self.a_lat_hard)
+                if out_s is None:
+                    break
+                Xs_s, w_s, slack_s, dts_s = out_s
+                new_near = float(np.max(slack_s[near_s])) if np.any(near_s) else 0.0
+                new_max = float(np.max(slack_s))
+                if new_near > cur_near + 1e-4 and new_max > cur_max + 1e-4:
+                    break
+                out = out_s
+                Xs, w, slack, dts = out_s
+                self.mpc.sol = (st, Xs, w)
+                acc_mpc = acc_sqp.copy()
+                vprof, vpred, acc, dpl, s_vis = self.speed_profiler.compute_profile(
+                    st, Xs[:, 0], Xs[:, 1], Xs[:, 2], kr, pv, scan, lx, ly, yaw, s_block,
+                    tr, est, self.planner.weaves, self.planner.slow_at, self.a_lat,
+                )
+                self.mpc.n_resolve += 1
+
         self.prof = (st, vpred, dpl, vprof)
         cum = self.speed_profiler.sp_cum
         emergency = False
@@ -386,6 +418,11 @@ class UnifiedCorridorMPC:
             self.detector.perceive(scan, lx, ly, yaw, t)
 
         full = (self.dp_res is None or self.plan is None or not self.split or wrapped or t - self.plan['t'] > 0.2)
+        if self.event_full and not full:
+            prev_boxes_, _, prev_sblk_, _, _ = self.dp_res
+            if (self.plan['emergency'] or self.plan['bad'] or prev_sblk_ is not None
+                    or (self.detector.active.size > 0 and len(prev_boxes_) == 0)):
+                full = True
         do_dp = full or self.phase == 0
         do_mpc = full or self.phase == 1 or t - self.plan['t'] > 1.75 * est.t_period
         self.phase = 1 - self.phase if not full else 1
@@ -396,11 +433,19 @@ class UnifiedCorridorMPC:
 
         # 4. 단일 DP 통로 계획 (Planning)
         if do_dp:
+            prev_dp_meta = (self.dp_res[0], self.dp_res[1]) if self.dp_res is not None else ([], [])
             boxes = self.detector.extract_boxes(s0)
             st, dpath, sides, s_block = self.planner.plan_corridor(
                 s0, d0, mu0 + pbeta, boxes, vv, w_h, t, self.a_lat_hard, est.c_tyre,
             )
             self.dp_res = (boxes, sides, s_block, st, dpath)
+            if self.event_full and not do_mpc:
+                if (len(boxes) != len(prev_dp_meta[0]) or sides != prev_dp_meta[1]
+                        or s_block is not None or self.planner.slow_at is not None
+                        or bool(self.planner.weaves)):
+                    do_mpc = True
+                    full = True
+                    self.phase = 1
         else:
             boxes, sides, s_block, st_old, dpath_old = self.dp_res
             st = s0 + self.ds * np.arange(N + 1)

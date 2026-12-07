@@ -1,7 +1,11 @@
 {
   "a_lat": 17.0,
   "a_lat_hard": 18.0,
-  "lat_alat": [0.06, 0.07, 13.714],
+  "lat_alat": [
+    0.06,
+    0.07,
+    13.714
+  ],
   "a_acc": 7.5,
   "c_acc": 0.85,
   "steer_ff": 1.0,
@@ -20,7 +24,7 @@
   "v_vis_safe": 4.0,
   "v_vis_hi": 8.0,
   "k_los": 1.0,
-  "t_los": 0.10,
+  "t_los": 0.1,
   "r_los": 0.05,
   "w_los": 0.12,
   "m_vis": 0.2,
@@ -47,20 +51,30 @@
   "slow_pre": 2.0,
   "slow_len": 4.0,
   "a_lat_slow": 7.0,
-  "slow_commit": [2.0, 0.5],
-  "lpts": [0.0, 0.15, 0.30, 0.435],
+  "slow_commit": [
+    2.0,
+    0.5
+  ],
+  "lpts": [
+    0.0,
+    0.15,
+    0.3,
+    0.435
+  ],
   "slack_bad": 0.22,
   "soft_em": 0.12,
   "soft_em_arm": 2.8,
   "soft_em_v": 1.2,
-  "creep_after": 0.20,
+  "creep_after": 0.2,
   "creep_v": 0.55,
   "creep_chk": 0.15,
-  "creep_slack": 0.10,
+  "creep_slack": 0.1,
   "creep_m_obs": 0.025,
   "creep_m_wall": 0.015,
   "prox_v": 1.8,
   "mu_max": 1.6,
   "fg_check": false,
-  "scan_median_win": 0
+  "scan_median_win": 0,
+  "sqp_iters": 2,
+  "event_full": true
 }

@@ -76,5 +76,7 @@
   "fg_check": false,
   "scan_median_win": 0,
   "sqp_iters": 2,
-  "event_full": true
+  "event_full": true,
+  "n": 52,
+  "r_max": 11.0
 }

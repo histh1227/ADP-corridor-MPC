@@ -120,12 +120,6 @@ export PYTHONPATH="$HERE${PYTHONPATH:+:$PYTHONPATH}"
 python3 -c "import numpy, scipy, numba, casadi, yaml, PIL" 2>/dev/null \
   || die "필요한 파이썬 패키지가 없습니다. 먼저 설치 스크립트를 실행하세요:  bash /home/misys/install_final_demo.sh"
 
-read SX SY QZ QW < <(python3 -c "
-import json, math, sys
-w = json.load(open(sys.argv[1]))['global_traj_wpnts_iqp']['wpnts'][0]
-print(w['x_m'], w['y_m'], math.sin(w['psi_rad'] / 2), math.cos(w['psi_rad'] / 2))
-" "$MAPS/$MAP/global_waypoints.json")
-[ -n "$QW" ] || die "시작 위치를 읽지 못했습니다: $MAPS/$MAP/global_waypoints.json"
 
 SPEC="localization.lidar_localizer:LidarLocDriver"
 KW="{\"init\": \"start\", \"forbid_gt\": true, \"inner\": \"drivers.unified_corridor_mpc:UnifiedCorridorMPC\", \"profile\": \"profiles/berlin_unified.json\", \"map_name\": \"$MAP\"}"
@@ -157,7 +151,38 @@ print_summary() {
     printf '%s\n' "$s"
     echo "==================================================="
   elif [ -n "$RACE_PID" ]; then
-    echo "race_manager 요약을 찾지 못했습니다. 기록 파일: $(ls -t "$STACK"/race_result/*.json 2>/dev/null | head -1)"
+    # scorer 가 요약을 출력하기 전에 종료된 경우: 이번 실행의 기록 파일(JSON)에서 같은 내용을 만든다
+    local j
+    j=$(sed -n 's/.*seed .* -> \(.*race_result_[0-9_]*\.json\).*/\1/p' "$RACE_LOG" 2>/dev/null | tail -1)
+    s=$([ -f "$j" ] && python3 - "$j" <<'PYEOF'
+import json, sys
+d = json.load(open(sys.argv[1]))
+c = d.get('collisions', {})
+best = d.get('best_lap')
+out = ['--- seed %s  ·  %s  ·  %d laps ---' % (d.get('seed'), d.get('map') or 'track', d.get('laps_completed', 0)),
+       '  best lap    ' + ('%.2f s' % best if best is not None else '-'),
+       '  collisions  %d   (obstacle %d, wall %d)' % (c.get('total', 0), c.get('obstacle', 0), c.get('wall', 0)),
+       '', '  lap      time     hits   obstacle   wall']
+for l in d.get('laps', []):
+    out.append('  %3d  %8.2f s%7d%11d%7d%s' % (l['lap'], l['time'], l['total'], l['obstacle'], l['wall'],
+                                              '   partial' if l.get('partial') else ''))
+if d.get('sessions'):
+    out += ['', '  session   laps      best   ended by']
+    for x in d['sessions']:
+        b = '%.2f s' % x['best_lap'] if x.get('best_lap') is not None else '-'
+        out.append('  %7d%7d%10s   %s' % (x['id'], x['lap_count'], b, x.get('ended_by') or '(running)'))
+out += ['', '  log:    ' + sys.argv[1]]
+print('\n'.join(out))
+PYEOF
+)
+    if [ -n "$s" ]; then
+      printf '%s\n' "$s" > "$RUN_DIR/summary.txt"
+      echo "================ race_manager 결과 ================"
+      printf '%s\n' "$s"
+      echo "==================================================="
+    else
+      echo "race_manager 요약을 찾지 못했습니다. 기록 파일: $(ls -t "$STACK"/race_result/*.json 2>/dev/null | head -1)"
+    fi
   fi
   driver_stats
   echo "실행 기록 폴더: $RUN_DIR"
@@ -188,6 +213,7 @@ cleanup() {
   exec 2> /dev/null  # 정리하면서 끝나는 백그라운드 작업마다 나오는 bash 알림을 숨긴다
   if [ -n "$groups" ]; then
     echo
+    : > "$RUN_DIR/.stopping" 2>/dev/null
     echo "종료 중: 주행 노드, race_manager, 시뮬레이터를 정리합니다 (최대 20초)..."
     for g in $groups; do kill -INT -- -$g 2>/dev/null; done
     for _ in $(seq 15); do
@@ -245,13 +271,7 @@ else
   echo "[2/3] [경고] race_manager 패키지가 없습니다: 장애물 없이 주행하며 랩 기록도 없습니다"
 fi
 
-# 차를 레이싱 라인 시작점에 놓는다 (시뮬레이터 브리지가 /initialpose 를 받는다)
-# 받는 쪽은 시뮬레이터 브리지와 particle_filter 두 개: 둘 다 연결될 때까지 기다리고, 안 되면 하나만이라도
-POSE="{header: {frame_id: map}, pose: {pose: {position: {x: $SX, y: $SY, z: 0.0}, orientation: {z: $QZ, w: $QW}}, covariance: [0.25,0,0,0,0,0, 0,0.25,0,0,0,0, 0,0,0,0,0,0, 0,0,0,0,0,0, 0,0,0,0,0,0, 0,0,0,0,0,0.068]}}"
-timeout 20 ros2 topic pub --once -w 2 /initialpose geometry_msgs/msg/PoseWithCovarianceStamped "$POSE" > /dev/null \
-  || timeout 20 ros2 topic pub --once -w 1 /initialpose geometry_msgs/msg/PoseWithCovarianceStamped "$POSE" > /dev/null \
-  || die "시작 위치(/initialpose)를 보내지 못했습니다. 로그: $BASE_LOG"
-
+# 차는 시뮬레이터 설정(sim.yaml)의 출발 포즈에서 그대로 출발한다. 주행 노드는 그 자리에서 LiDAR 로 위치를 잡는다.
 if kill -0 $WARM_PID 2>/dev/null; then
   echo "      numba 커널 컴파일을 기다리는 중 (이 컴퓨터에서 처음 실행할 때만 30초~2분)..."
 fi
@@ -276,7 +296,9 @@ echo "      로그: $RUN_DIR/{base,race,driver}.log"
 tail -n +1 -F "$RACE_LOG" 2>/dev/null \
   | grep --line-buffered -E "\[scorer\]: (lap [0-9]+  |crossed the line|(obstacle|wall) collision #|car was moved|crossing ignored)" \
   | sed -u -E -e 's/^.*\[scorer\]: /  /' -e '0,/crossed the line/{/car was moved/d}' &
-tail -n 0 -F "$DRV_LOG" 2>/dev/null | grep --line-buffered -E "\[ERROR\]|Traceback" &
+# 종료 중에 노드가 내는 메시지는 화면에 옮기지 않는다 (driver.log 에는 남는다)
+tail -n 0 -F "$DRV_LOG" 2>/dev/null | grep --line-buffered -E "\[ERROR\]|Traceback" \
+  | while IFS= read -r line; do [ -e "$RUN_DIR/.stopping" ] || printf '%s\n' "$line"; done &
 
 T0=$(date +%s)
 while :; do

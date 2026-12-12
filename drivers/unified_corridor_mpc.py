@@ -78,6 +78,9 @@ class UnifiedCorridorMPC:
             # 저속 안전 가드 (전진 전용)
             creep_slack=-1.0, creep_dist=0.8, creep_chk=0.0, creep_m_obs=0.04, creep_m_wall=0.03,
             prox_v=0.0, prox_t=0.4, mu_max=0.0,
+            # 헤딩오차 범위: MPC 해의 |mu| 소프트 상한 mu_lim (rho_mu1, rho_mu2, 속도 mu_lim_v 미만에서만),
+            # mu_max 가드의 복귀 임계 mu_rec (0 이면 끔)
+            mu_lim=0.0, rho_mu1=500.0, rho_mu2=5000.0, mu_lim_v=0.0, mu_rec=0.0,
             # 맵 및 레이싱라인
             line_ktrig=0.9, line_kmax=1.0, line_dkmax=2.0, line_clr=0.35, line_wdev=0.001,
             map_name='berlin', raceline_file=None, lat_alat=None,
@@ -170,6 +173,7 @@ class UnifiedCorridorMPC:
         self.odo = 0.0
         self.t_odo = None
         self._creep_blocked = False
+        self._mu_sat = False
 
     def _clock(self, t):
         if self.t_off is None:
@@ -568,6 +572,23 @@ class UnifiedCorridorMPC:
             self.a_cmd = min(self.a_cmd, 0.0)
             if self.t_stop is None and vv < 0.15:
                 self.t_stop = t
+
+        if self.mu_rec > 0.0 and self.mu_max > 0.0:
+            # mu_max 가드의 포화: 헤딩오차가 경로 좌표 모델의 범위를 벗어나면 조향을 트랙 방향 쪽 끝까지 돌리고,
+            # 조향각이 따라온 뒤 전방 차체 여유가 있을 때만 creep_v 로 전진한다 (전진 전용). |mu| < mu_rec 에서 풀린다.
+            if abs(mu0) > self.mu_max:
+                self._mu_sat = True
+            elif abs(mu0) < self.mu_rec:
+                self._mu_sat = False
+            if self._mu_sat:
+                steer = -math.copysign(STEER_MAX, mu0)
+                self.steer_prev = steer
+                speed = 0.0
+                if (abs(pdelta - steer) < 0.05
+                        and self.detector.fwd_clear(x, y, yaw, steer, max(self.creep_chk, 0.3 * vv))):
+                    speed = self.creep_v
+                self.a_cmd = min(self.a_cmd, 0.0)
+                self.mpc.sol_bad = True
 
         # 후진 불가 규정 최종 보장
         speed = max(0.0, float(speed))

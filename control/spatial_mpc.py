@@ -220,8 +220,18 @@ class SpatialLTVMPC:
         self.hp_tol = tuple(p['hp_tol'])
         self.hp_mode = int(p['hp_mode'])
         self.ref_dp = bool(p['ref_dp'])
+        # 헤딩오차 범위 (mu_lim > 0): 경로 좌표 모델은 진행 방향이 트랙 방향에서 크게 벗어나면 성립하지 않는다
+        # (구간 길이의 1/cos 보정이 cos >= 0.3 에서 잘린다). 해의 |mu| 가 mu_lim 을 넘으면 같은 QP 에
+        # |mu| <= mu_lim 소프트 제약(rho_mu1, rho_mu2)을 더해 다시 푼다. 넘지 않으면 해는 그대로다.
+        # mu_lim_v > 0 이면 예측 속도가 그보다 낮을 때만 적용한다 (고속의 늦은 회피 계획은 건드리지 않는다).
+        self.mu_lim = float(p.get('mu_lim', 0.0))
+        self.rho_mu1 = float(p.get('rho_mu1', 0.0))
+        self.rho_mu2 = float(p.get('rho_mu2', 0.0))
+        self.mu_lim_v = float(p.get('mu_lim_v', 0.0))
 
         self.hp = self._build_hpipm()
+        self.hp_mu = self._build_hpipm(mu_row=True) if self.mu_lim > 0.0 else None
+        self.n_mu = 0
 
         # Numba 커널 워밍업
         _expm_fr_k(np.zeros((2, 7, 7)))
@@ -238,31 +248,37 @@ class SpatialLTVMPC:
 
         self.reset()
 
-    def _build_hpipm(self):
+    def _build_hpipm(self, mu_row=False):
         """N 단계 OCP QP 의 차원, 제약 인덱스, 슬랙 가중치를 정해 HPIPM 솔버를 만든다.
 
         단계 0 은 초기 상태를 상하한으로 고정하고, 1..N 단계는 조향각 상한 + 통로/횡가속도 소프트 제약을 둔다.
         통로 슬랙 가중치는 가까운 단계일수록 크게(slack_near, slack_len) 해 당장의 침범을 더 강하게 막는다.
         """
         N, nl = self.n, len(self.lpts)
+        m = 1 if mu_row else 0
         nx = [5] * (N + 1)
         nu = [1] * N + [0]
         nbx = [5] + [1] * N
         nbu = [1] * N + [0]
-        ng = [0] + [nl + 1] * N
-        ns = [0] + [nl + 1] * N
+        ng = [0] + [nl + 1 + m] * N
+        ns = [0] + [nl + 1 + m] * N
         idxbx = [[0, 1, 2, 3, 4]] + [[4]] * N
         idxbu = [[0]] * N + [[]]
-        idxs = [[]] + [[2 + j for j in range(nl + 1)]] * (N - 1) + [[1 + j for j in range(nl + 1)]]
+        idxs = [[]] + [[2 + j for j in range(nl + 1 + m)]] * (N - 1) + [[1 + j for j in range(nl + 1 + m)]]
         Zl, zl = [[]], [[]]
         for k in range(1, N + 1):
             fk = 1.0 + self.slack_near * math.exp(-k * self.ds / self.slack_len)
-            Zl.append([2 * self.rho2 * fk] * nl + [2 * self.rhoa2])
-            zl.append([self.rho1 * fk] * nl + [self.rhoa1])
+            Zl.append([2 * self.rho2 * fk] * nl + [2 * self.rhoa2] + [2 * self.rho_mu2] * m)
+            zl.append([self.rho1 * fk] * nl + [self.rhoa1] + [self.rho_mu1] * m)
         R = [np.array([[2 * self.r_w]])] * N + [np.zeros((0, 0))]
         hp = _Hpipm(N, nx, nu, nbx, nbu, ng, ns, idxbx, idxbu, idxs, Zl, Zl, zl, zl, R,
                     iter_max=self.hp_iter, tol=self.hp_tol, mode=self.hp_mode)
         hp.setup_all(nbx, nbu, idxbx, idxbu, idxs, Zl, zl, R)
+        if mu_row:
+            # 마지막 제약 행: -mu_lim <= mu <= mu_lim (값이 고정이라 한 번만 쓴다. 커널은 앞의 nl + 1 행만 채운다)
+            hp.bC[1:, 1, nl + 1] = 1.0
+            hp.blg[1:, nl + 1] = -self.mu_lim
+            hp.bug[1:, nl + 1] = self.mu_lim
         return hp
 
     def reset(self):
@@ -293,4 +309,17 @@ class SpatialLTVMPC:
         status, _, Xs = hp.solve_all()
         if status not in (0, 1) or not np.all(np.isfinite(Xs)):
             return None
+        if (self.hp_mu is not None and (self.mu_lim_v <= 0.0 or vpred[0] < self.mu_lim_v)
+                and float(np.max(np.abs(Xs[1:, 1]))) > self.mu_lim):
+            h2 = self.hp_mu
+            for a, b in ((h2.bA, hp.bA), (h2.bB, hp.bB), (h2.bb, hp.bb), (h2.bQ, hp.bQ), (h2.bq, hp.bq),
+                         (h2.blbx, hp.blbx), (h2.bubx, hp.bubx)):
+                a[...] = b
+            h2.bC[:, :, :nl + 1] = hp.bC
+            h2.blg[:, :nl + 1] = hp.blg
+            h2.bug[:, :nl + 1] = hp.bug
+            status2, _, Xs2 = h2.solve_all()
+            if status2 in (0, 1) and np.all(np.isfinite(Xs2)):
+                Xs = Xs2
+                self.n_mu += 1
         return Xs, np.diff(Xs[:, 4]) / dt, _hp_slack_k(Xs, cmu, lgc, ugc), dt
